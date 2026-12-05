@@ -769,9 +769,28 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
 
 // TikTok's buttons. Pack = Ship Package (arrange shipment); there is no
 // Ready to Ship step on TikTok, and no seller-initiated Cancel. Gated on the
-// raw TikTok status the ship API accepts, like Lazada's.
-function renderTikTokActions(t, order, { grow, acting, onPack }) {
+// raw TikTok status each API accepts, like Lazada's.
+function renderTikTokActions(t, order, { grow, acting, onPack, onPrintAWB, printing }) {
   const tab = getOrderTab(order)
+
+  // A TikTok label exists only between Pack and courier pickup — TikTok
+  // refuses it once collected — so Print AWB shows for AWAITING_COLLECTION
+  // only, and there is no reprint from the Shipped tab (unlike Shopee/Lazada).
+  if (tab === 'inprocess' && order.rawStatus === 'AWAITING_COLLECTION') {
+    return (
+      <Button
+        size="sm"
+        disabled={printing}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPrintAWB?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {printing ? <Loader2 className="animate-spin" /> : <Printer />} {t('orders.actions.printAwb')}
+      </Button>
+    )
+  }
 
   if (tab === 'new' && order.rawStatus === 'AWAITING_SHIPMENT') {
     return (
@@ -810,12 +829,14 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
       grow: fullWidth ? 'flex-1' : '',
       acting: actingId === order.id,
       onPack,
+      onPrintAWB,
+      printing: printingId === order.id,
     })
   }
 
   // Website orders have no actions, and it is not a missing integration: catsplaytoy.com parcels are packed and labelled by
-  // hand on purpose. There is no AWB to print (PRINTABLE_PLATFORMS in
-  // src/lib/awb.js is Shopee-only) and nothing to ship_order against, so the
+  // hand on purpose. There is no AWB to print (website is not in
+  // PRINTABLE_PLATFORMS in src/lib/awb.js) and nothing to ship_order against, so the
   // card deliberately shows no buttons rather than buttons that would fail.
   // Status changes arrive from the site's own webhook instead.
   //

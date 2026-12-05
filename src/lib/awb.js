@@ -1,4 +1,4 @@
-// Shared helpers for printing Shopee and Lazada AWB labels.
+// Shared helpers for printing Shopee, Lazada and TikTok AWB labels.
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { FileOpener } from '@capacitor-community/file-opener'
@@ -10,22 +10,25 @@ import { apiUrl } from '@/lib/apiBase'
 // /order/package/document/get `file` field is an HTML iframe wrapper, so
 // api/_lib/lazadaFulfil.js downloads the real PDF from the signed `pdf_url`
 // instead and checks it (%PDF magic, parses, one page per package) before
-// returning it in the same shape as Shopee's. TikTok is still excluded: its
-// label API is only reachable in the narrow window between packing and
-// courier pickup. Add a platform here once its own print-awb endpoint is
+// returning it in the same shape as Shopee's. TikTok's label is a 24-hour
+// doc_url per package that api/_lib/tiktokFulfil.js downloads and verifies the
+// same way — but only exists between Pack and courier pickup (TikTok refuses
+// it after collection), so TikTok orders are printable only while
+// AWAITING_COLLECTION. Add a platform here once its own print-awb endpoint is
 // wired up (and route it in printAwbPath below).
-export const PRINTABLE_PLATFORMS = ['shopee', 'lazada']
+export const PRINTABLE_PLATFORMS = ['shopee', 'lazada', 'tiktok']
 
 /**
  * The print-awb endpoint for a platform (raw slug or display label, any case).
  * Both return the same response shapes, so everything after the fetch is
- * shared. Lazada's lives on api/lazada.js because the project is at the
- * serverless-function cap.
+ * shared. Lazada's and TikTok's live on api/lazada.js / api/tiktok.js because
+ * the project is at the serverless-function cap.
  */
 export function printAwbPath(platform) {
-  return String(platform ?? '').toLowerCase() === 'lazada'
-    ? '/api/lazada?action=print-awb'
-    : '/api/shopee/print-awb'
+  const slug = String(platform ?? '').toLowerCase()
+  if (slug === 'lazada') return '/api/lazada?action=print-awb'
+  if (slug === 'tiktok') return '/api/tiktok?action=print-awb'
+  return '/api/shopee/print-awb'
 }
 
 // Browsers throttle or block a burst of downloads fired back to back.

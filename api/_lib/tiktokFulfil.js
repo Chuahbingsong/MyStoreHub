@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib';
 import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken } from './tiktok.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { loadShopCredentials } from './tiktokSync.js';
@@ -178,21 +179,64 @@ export async function fetchPackageLive(ctx, packageId, step) {
   return body.data;
 }
 
+// Get Order Detail takes at most 50 ids per call.
+const ORDER_DETAIL_MAX_IDS = 50;
+
+function chunk(array, size) {
+  const out = [];
+  for (let i = 0; i < array.length; i += size) out.push(array.slice(i, i + size));
+  return out;
+}
+
 /**
- * The buyer cancellation request on this order that is waiting for the
- * seller, or null. TikTok leaves the order status unchanged while one is open
- * (like Lazada), and order detail omits is_buyer_request_cancel on live
- * orders, so Search Cancellations is the reliable source. A code-0 answer
- * with `cancellations` omitted means there are none (observed live).
+ * Many orders, live, keyed by String(id). An id TikTok didn't return is
+ * absent from the Map; callers treat that as "could not verify", never as
+ * "nothing to do".
  */
+export async function fetchOrdersLive(ctx, orderIds, step) {
+  const byId = new Map();
+  for (const batch of chunk(orderIds.map(String), ORDER_DETAIL_MAX_IDS)) {
+    const body = await tiktokCall(ctx, 'GET', '/order/202309/orders', { query: { ids: batch.join(',') }, step });
+    for (const order of body.data?.orders ?? []) byId.set(String(order.id), order);
+  }
+  return byId;
+}
+
+/**
+ * Buyer cancellation requests waiting for the seller, keyed by String(order
+ * id). TikTok leaves the order status unchanged while one is open (like
+ * Lazada), and order detail omits is_buyer_request_cancel on live orders, so
+ * Search Cancellations is the reliable source. A code-0 answer with
+ * `cancellations` omitted means there are none (observed live).
+ *
+ * orderIds: restrict to these orders, or null for every pending request in
+ * the shop (what the sync uses).
+ */
+export async function fetchPendingCancellations(ctx, orderIds, step) {
+  const byOrder = new Map();
+  const groups = orderIds ? chunk(orderIds.map(String), ORDER_DETAIL_MAX_IDS) : [null];
+  for (const ids of groups) {
+    let pageToken = '';
+    do {
+      const query = { page_size: '50' };
+      if (pageToken) query.page_token = pageToken;
+      const body = await tiktokCall(ctx, 'POST', '/return_refund/202309/cancellations/search', {
+        query,
+        body: { ...(ids ? { order_ids: ids } : {}), cancel_status: ['CANCELLATION_REQUEST_PENDING'] },
+        step,
+      });
+      for (const c of body.data?.cancellations ?? []) {
+        if (c.cancel_status === 'CANCELLATION_REQUEST_PENDING') byOrder.set(String(c.order_id), c);
+      }
+      pageToken = body.data?.next_page_token ?? '';
+    } while (pageToken);
+  }
+  return byOrder;
+}
+
+/** The pending buyer cancellation on one order, or null. */
 export async function fetchPendingCancellation(ctx, orderId, step) {
-  const body = await tiktokCall(ctx, 'POST', '/return_refund/202309/cancellations/search', {
-    query: { page_size: '20' },
-    body: { order_ids: [String(orderId)], cancel_status: ['CANCELLATION_REQUEST_PENDING'] },
-    step,
-  });
-  const list = body.data?.cancellations ?? [];
-  return list.find((c) => String(c.order_id) === String(orderId)) ?? null;
+  return (await fetchPendingCancellations(ctx, [orderId], step)).get(String(orderId)) ?? null;
 }
 
 /* ------------------------------ DB writes ------------------------------ */
@@ -382,6 +426,202 @@ export async function packTikTokOrder(store, orderId, { sleep = defaultSleep } =
   } catch (err) {
     console.error(`[tiktok-fulfil] pack ${orderId} failed:`, err.message);
     await logSyncComplete(logId, 'error', `Pack ${orderId} failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
+
+/* ------------------------------- Labels -------------------------------- */
+
+// A TikTok label exists only after shipment is arranged and before the
+// courier collects the parcel (Fulfillment API overview FAQ; live: a
+// collected package answers 21042102). So AWAITING_COLLECTION is the one
+// printable order status.
+export const TIKTOK_LABEL_STATUSES = new Set(['AWAITING_COLLECTION']);
+
+// Why an order outside that window has no label, in the seller's words.
+function noLabelReason(status) {
+  if (status === 'AWAITING_SHIPMENT') return 'Not packed yet — Pack it first';
+  if (status === 'PARTIALLY_SHIPPING') return 'Partly shipped — print its labels in TikTok Seller Center';
+  if (['IN_TRANSIT', 'DELIVERED', 'COMPLETED'].includes(status)) {
+    return 'Already collected by the courier — TikTok no longer issues this label';
+  }
+  if (status === 'CANCELLED') return 'Order is cancelled';
+  return `No label for an order that is ${status ?? 'unknown'} on TikTok`;
+}
+
+// Shipping-document errors that mean "try again in a moment".
+const LABEL_NOT_READY_CODES = new Set([11034037, 11034023, 21023022]);
+// ...and ones worth translating for the seller.
+const LABEL_ERROR_TEXT = {
+  21042102: 'Already collected by the courier — TikTok no longer issues this label',
+  21023035: 'Shipment not arranged yet — Pack it first',
+  21042104: 'Shipment not arranged yet — Pack it first',
+  21023059: 'Package has been cancelled',
+};
+
+// Label calls in flight at once. TikTok's suggested starting rate for reads
+// is 3-10/s per app+shop (Rate limits doc); 3 parallel calls with a download
+// each stays well inside that, and 429s are retried by tiktokCall anyway.
+const LABEL_CONCURRENCY = 3;
+
+/**
+ * One package's label as verified PDF bytes.
+ *
+ * Get Package Shipping Document returns `doc_url`, a URL valid for 24 hours
+ * (docs) — it is downloaded here, server-side, and never handed to the
+ * client, the same way Lazada's pdf_url is. Verified before returning: HTTP
+ * 2xx, bytes start with %PDF-, pdf-lib parses it, at least one page.
+ */
+async function fetchPackageLabel(ctx, packageId, { sleep = defaultSleep } = {}) {
+  let body;
+  for (let attempt = 0; ; attempt += 1) {
+    try {
+      body = await tiktokCall(ctx, 'GET', `/fulfillment/202309/packages/${encodeURIComponent(packageId)}/shipping_documents`, {
+        query: { document_type: 'SHIPPING_LABEL', document_size: 'A6', document_format: 'PDF' },
+        step: 'get_label',
+      });
+      break;
+    } catch (err) {
+      const code = Number(err.tiktokResponse?.code);
+      if (LABEL_NOT_READY_CODES.has(code) && attempt < 2 && Date.now() + 1500 < (ctx.rateLimit?.deadline ?? Infinity)) {
+        await sleep(1500);
+        continue;
+      }
+      if (LABEL_ERROR_TEXT[code]) throw new TikTokStepError('get_label', LABEL_ERROR_TEXT[code], err.tiktokResponse);
+      throw err;
+    }
+  }
+
+  const docUrl = body.data?.doc_url;
+  if (!docUrl) {
+    throw new TikTokStepError('get_label', 'TikTok reported success but returned no doc_url', body);
+  }
+
+  let response;
+  let buffer;
+  try {
+    response = await fetch(docUrl);
+    buffer = Buffer.from(await response.arrayBuffer());
+  } catch (err) {
+    throw new TikTokStepError('download_label', `Failed to download the label PDF: ${err.message}`);
+  }
+  if (!response.ok || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new TikTokStepError(
+      'download_label',
+      `Label download was not a PDF (HTTP ${response.status}, content-type ${response.headers.get('content-type')}, ${buffer.length} bytes)`
+    );
+  }
+
+  let pageCount;
+  try {
+    pageCount = (await PDFDocument.load(buffer, { ignoreEncryption: true })).getPageCount();
+  } catch (err) {
+    throw new TikTokStepError('download_label', `Label PDF could not be parsed: ${err.message}`);
+  }
+  if (pageCount < 1) throw new TikTokStepError('download_label', 'Label PDF has no pages');
+
+  console.log(`[tiktok-fulfil] label ok: package ${packageId}, ${pageCount} page(s), ${buffer.length} bytes`);
+  return buffer;
+}
+
+/**
+ * Labels for a list of one store's orders, ready to send to the device.
+ *
+ * Packages come from a live order read, never orders.package_number, so a
+ * multi-package order prints every package. There is no batch label call on
+ * TikTok: one call (plus one download) per package, LABEL_CONCURRENCY at a
+ * time, then merged by the caller — so mixed couriers are no problem.
+ *
+ * An order counts as printed only when EVERY one of its packages printed;
+ * a partly printed order's labels are dropped, not sent.
+ *
+ * Returns { pdfs: Buffer[] (caller's order), printedOrderSns, failed, skipped },
+ * failed/skipped being [{ order_sn, reason }] — the shape the client's
+ * describeFailedOrders() reads. Never marks anything printed: that stays with
+ * confirm-awb-printed, after the PDF reaches the device.
+ */
+export async function fetchTikTokLabels(store, orderSns, { deadline = Infinity, sleep = defaultSleep } = {}) {
+  const logId = await logSyncStart(store.id, 'tiktok_print_awb');
+  try {
+    const ctx = await getTikTokContext(store, { deadline });
+    const sns = orderSns.map(String);
+
+    // 1. Live order read + pending buyer cancellations.
+    const orders = await fetchOrdersLive(ctx, sns, 'label_read_orders');
+    const pendingCancels = await fetchPendingCancellations(ctx, sns, 'label_cancel_check');
+
+    const skipped = [];
+    const packagesByOrder = new Map();
+    for (const sn of sns) {
+      const order = orders.get(sn);
+      if (!order) {
+        skipped.push({ order_sn: sn, reason: 'TikTok returned no order for this id' });
+        continue;
+      }
+      if (pendingCancels.has(sn) || order.is_buyer_request_cancel === true) {
+        skipped.push({ order_sn: sn, reason: 'Buyer cancellation is open on this order — not printing a label' });
+        continue;
+      }
+      if (!TIKTOK_LABEL_STATUSES.has(order.status)) {
+        skipped.push({ order_sn: sn, reason: noLabelReason(order.status) });
+        continue;
+      }
+      const packages = packageIdsOf(order);
+      if (packages.length === 0) {
+        skipped.push({ order_sn: sn, reason: 'TikTok shows no package for this order' });
+        continue;
+      }
+      packagesByOrder.set(sn, packages);
+    }
+
+    // 2. One label per package, a few at a time.
+    const queue = [...packagesByOrder.values()].flat();
+    const pdfByPackage = new Map();
+    const packageErrors = new Map();
+    let next = 0;
+    async function worker() {
+      while (next < queue.length) {
+        const packageId = queue[next++];
+        if (Date.now() >= deadline) {
+          packageErrors.set(packageId, 'Ran out of time this run — print again to continue');
+          continue;
+        }
+        try {
+          pdfByPackage.set(packageId, await fetchPackageLabel(ctx, packageId, { sleep }));
+        } catch (err) {
+          if (!(err instanceof TikTokStepError)) throw err;
+          packageErrors.set(packageId, err.message);
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(LABEL_CONCURRENCY, queue.length) }, worker));
+
+    // 3. Order-level outcome, in the caller's order.
+    const pdfs = [];
+    const printedOrderSns = [];
+    const failed = [];
+    for (const [sn, packages] of packagesByOrder) {
+      const missing = packages.filter((p) => !pdfByPackage.has(p));
+      if (missing.length === 0) {
+        packages.forEach((p) => pdfs.push(pdfByPackage.get(p)));
+        printedOrderSns.push(sn);
+      } else {
+        failed.push({ order_sn: sn, reason: missing.map((p) => `${p}: ${packageErrors.get(p) ?? 'not printed'}`).join('; ') });
+      }
+    }
+
+    const summary = `Labels: ${printedOrderSns.length}/${sns.length} order(s) printed (${pdfs.length} package label(s)), ${failed.length} failed, ${skipped.length} skipped${rateLimitNote(ctx.rateLimit)}`;
+    await logSyncComplete(
+      logId,
+      printedOrderSns.length > 0 ? 'success' : 'error',
+      `${summary}${failed.length ? ` | failed: ${failed.map((f) => `${f.order_sn} ${f.reason}`).join(' / ')}` : ''}${skipped.length ? ` | skipped: ${skipped.map((x) => `${x.order_sn} ${x.reason}`).join(' / ')}` : ''}`.slice(0, 4000)
+    );
+    console.log('[tiktok-fulfil]', summary);
+
+    return { pdfs, printedOrderSns, failed, skipped };
+  } catch (err) {
+    console.error(`[tiktok-fulfil] labels for store ${store.id} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `Labels failed at ${err.step ?? 'unknown'}: ${err.message}`);
     throw err;
   }
 }

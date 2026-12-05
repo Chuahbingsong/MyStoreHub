@@ -35,16 +35,26 @@ import {
 // need a label. SHIPPED/COMPLETED/CANCELLED are already out the door.
 // Shopee: READY_TO_SHIP (listed, not yet printable) and PROCESSED.
 // Lazada: packed and ready_to_ship — a Lazada label exists from packed on.
+// TikTok: AWAITING_COLLECTION only — its label exists between Pack and
+// courier pickup, and TikTok refuses it after collection.
 const SHOPEE_PRINTABLE_STATUSES = ['READY_TO_SHIP', 'PROCESSED']
 const LAZADA_PRINTABLE_STATUSES = ['packed', 'ready_to_ship']
-const PRINTABLE_STATUSES = [...SHOPEE_PRINTABLE_STATUSES, ...LAZADA_PRINTABLE_STATUSES]
+const TIKTOK_PRINTABLE_STATUSES = ['AWAITING_COLLECTION']
+const PRINTABLE_STATUSES = [
+  ...SHOPEE_PRINTABLE_STATUSES,
+  ...LAZADA_PRINTABLE_STATUSES,
+  ...TIKTOK_PRINTABLE_STATUSES,
+]
 
 // Statuses the merged "print all" sweep (api/_lib/awbPrintAll.js) covers.
-const MERGEABLE_STATUSES = new Set(['PROCESSED', ...LAZADA_PRINTABLE_STATUSES])
+const MERGEABLE_STATUSES = new Set(['PROCESSED', ...LAZADA_PRINTABLE_STATUSES, ...TIKTOK_PRINTABLE_STATUSES])
 
-// Group key for a Lazada store's single group. Lazada mixes couriers in one
-// label document (confirmed live), so its orders are not split by courier.
+// Group key for a Lazada or TikTok store's single group. Lazada mixes
+// couriers in one label document (confirmed live); TikTok labels are fetched
+// per package and merged server-side, so couriers don't matter there either.
 const ALL_COURIERS = '*'
+// Platforms whose store is one group whatever its couriers.
+const SINGLE_GROUP_PLATFORMS = new Set(['lazada', 'tiktok'])
 
 // The map key for orders with no courier_name. Deliberately the empty string
 // and NOT a display label: this value is a Map key, half of groupKey(), and a
@@ -74,15 +84,16 @@ function groupKey(storeId, courier) {
 
 /**
  * Shopee cannot put different logistics channels in one document, so a
- * Shopee batch is exactly one store + one courier. Lazada can, so a Lazada
- * store is one group (ALL_COURIERS) whatever its couriers.
+ * Shopee batch is exactly one store + one courier. Lazada can, and TikTok's
+ * per-package labels are merged server-side, so a Lazada or TikTok store is
+ * one group (ALL_COURIERS) whatever its couriers.
  */
 function buildSections(orders, storesById) {
   const byStore = new Map()
 
   orders.forEach((order) => {
     const storeId = order.store_id
-    const courier = order.platform === 'lazada' ? ALL_COURIERS : order.courier_name || NO_COURIER
+    const courier = SINGLE_GROUP_PLATFORMS.has(order.platform) ? ALL_COURIERS : order.courier_name || NO_COURIER
 
     if (!byStore.has(storeId)) byStore.set(storeId, new Map())
     const byCourier = byStore.get(storeId)
@@ -107,7 +118,7 @@ function buildSections(orders, storesById) {
         key: groupKey(storeId, courier),
         storeId,
         platform: store?.platform ?? 'shopee',
-        // null for both "unknown" and Lazada's all-couriers group; the label
+        // null for both "unknown" and the Lazada/TikTok all-couriers group; the label
         // for each is resolved at render (allCouriers vs unknownCourier).
         courier: courier === ALL_COURIERS ? null : courier || null,
         allCouriers: courier === ALL_COURIERS,
@@ -310,7 +321,7 @@ export default function BulkPrint() {
   }
 
   /**
-   * One merged PDF for the whole Shopee + Lazada backlog, across every store and
+   * One merged PDF for the whole Shopee + Lazada + TikTok backlog, across every store and
    * courier. Distinct from the per-group buttons below: those ask Shopee for
    * one document per logistics channel, which is what Shopee itself supports.
    * This one stitches the labels together server-side instead, so the operator
