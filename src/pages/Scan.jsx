@@ -453,7 +453,13 @@ export default function Scan() {
                   </p>
                   <p className="truncate text-lg font-bold text-[#1F2937]">
                     {result.buyer_name || t('scan.unknownBuyer')}
+                    {/* Lazada masks the buyer (lazadaSync.js mapOrderToRow):
+                        the city is the only clean detail it gives. */}
+                    {result.platform === 'lazada' && result.region ? ` · ${result.region}` : ''}
                   </p>
+                  {result.platform === 'lazada' && (
+                    <p className="text-xs text-[#6B7280]">{t('scan.buyerHiddenLazada')}</p>
+                  )}
                 </div>
                 {/* An unmapped status keeps showing Shopee's raw string rather
                     than being mislabelled — same fallback as Orders' OTHER_TAB. */}

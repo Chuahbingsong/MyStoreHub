@@ -571,16 +571,23 @@ async function fetchOrderItems(host, accessToken, orderIdBatch) {
 /**
  * Maps one Lazada order (plus its already-fetched items) to an `orders` row.
  *
- * CONFIRMED: buyer PII is MASKED under this app's permission scope —
- * first_name, last_name, phone and address1 all come back masked or empty. So
- * buyer_name, buyer_phone and shipping_address are OMITTED from this object
- * entirely rather than written as masked junk. Omitting a key leaves the column
- * untouched on an upsert-update, the same convention tiktokSync.js uses for
- * Shopee-only columns. city / post_code / country are clean, and city is what
- * feeds `region`.
+ * CONFIRMED (live, 2026-12-05): Lazada masks buyer PII for every Open Platform
+ * app since 2026-07-01 — names, phone and address lines come back as first +
+ * last character with asterisks between (e.g. "A**b"); recipient_info and
+ * delivery_info are empty. Only a Delivery-by-Seller exemption unmasks them,
+ * which this seller (Lazada logistics, dropship) does not qualify for or need:
+ * the AWB label Lazada renders carries the full address.
+ *
+ * buyer_name stores the recipient's name exactly as Lazada returns it (masked),
+ * so the Orders page can show "A**b · Banting" next to its "hidden by Lazada"
+ * note — the only buyer data kept beyond the city. It is always present (null
+ * when Lazada gives none) because a batched upsert NULLs a key some rows lack.
+ * buyer_phone and shipping_address stay OMITTED rather than written as masked
+ * junk; omitting a key leaves the column untouched on an upsert-update.
+ * city / post_code / country are clean, and city is what feeds `region`.
  *
  * Also omitted, because Lazada has no equivalent at all: paid_at, and every
- * Shopee-specific column (package_number, cancel_reason, buyer_message, ...).
+ * Shopee-specific column (cancel_reason, buyer_message, ...).
  */
 function mapOrderToRow(storeId, currency, lazadaOrder, items) {
   const shipping = lazadaOrder.address_shipping ?? {};
@@ -593,6 +600,7 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     platform: 'lazada',
     platform_order_id: String(lazadaOrder.order_id),
     order_status: orderStatus,
+    buyer_name: lazadaBuyerName(lazadaOrder),
     region: shipping.city ?? null,
     total_amount: lazadaOrder.price ?? null,
     currency,
@@ -614,6 +622,19 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     order_created_at: lazadaOrder.created_at ? new Date(lazadaOrder.created_at).toISOString() : null,
     synced_at: new Date().toISOString(),
   };
+}
+
+// The recipient's name as Lazada returns it (masked, e.g. "A**b"): the
+// shipping address's name first, since that is who the parcel goes to, else
+// the account holder's. Never unmasked or guessed at.
+export function lazadaBuyerName(lazadaOrder) {
+  const join = (first, last) => [first, last].map((s) => String(s ?? '').trim()).filter(Boolean).join(' ');
+  const shipping = lazadaOrder?.address_shipping ?? {};
+  return (
+    join(shipping.first_name, shipping.last_name) ||
+    join(lazadaOrder?.customer_first_name, lazadaOrder?.customer_last_name) ||
+    null
+  );
 }
 
 // Lazada's cancel_trigger_time is documented only as a Number. Milliseconds
