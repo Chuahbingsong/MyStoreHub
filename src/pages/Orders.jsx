@@ -484,6 +484,15 @@ async function postOrderAction(session, order, action) {
 }
 
 
+// Buyer line on the card and the detail sheet. For Lazada, whose API masks the
+// buyer, it folds the city in ("A**b · Banting") because the phone and
+// address lines below are replaced by the hidden-by-Lazada note.
+function buyerHeadline(t, order) {
+  const name = order.buyer ?? t('orders.unknownBuyer')
+  if (!order.buyerHidden || !order.region || order.region === '-') return name
+  return `${name} · ${order.region}`
+}
+
 function mapSupabaseOrder(row, storeNames) {
   const platform = PLATFORM_LABELS[row.platform] ?? row.platform
   // shippedAt is passed for the website 'refunded' split (Returns vs
@@ -536,6 +545,10 @@ function mapSupabaseOrder(row, storeNames) {
     platform_order_id: row.platform_order_id,
     platform,
     buyer: row.buyer_name || null,
+    // Lazada masks every buyer field its API returns (see lazadaSync.js's
+    // mapOrderToRow); the label it renders is the only place the full
+    // details exist. Platform-level, not inferred from the name's asterisks.
+    buyerHidden: row.platform === 'lazada',
     phone: row.buyer_phone || '-',
     address: row.shipping_address || '-',
     region: row.region || '-',
@@ -1102,10 +1115,16 @@ function OrderCard({
         <div className="mt-2.5">
           {/* Buyer name/phone/region are Shopee DATA — untouched. */}
           <p className="text-base leading-tight font-semibold text-[#1F2937]">
-            {order.buyer ?? t('orders.unknownBuyer')}
+            {buyerHeadline(t, order)}
           </p>
-          <p className="mt-0.5 text-xs text-[#6B7280]">{order.phone}</p>
-          <p className="text-xs text-[#9CA3AF]">{order.region}</p>
+          {order.buyerHidden ? (
+            <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+          ) : (
+            <>
+              <p className="mt-0.5 text-xs text-[#6B7280]">{order.phone}</p>
+              <p className="text-xs text-[#9CA3AF]">{order.region}</p>
+            </>
+          )}
         </div>
 
         {flagBadges.length > 0 && (
@@ -2506,11 +2525,17 @@ export default function Orders() {
                   </h3>
                   {/* Name, phone, address, region are all Shopee DATA. */}
                   <p className="mt-1.5 text-lg font-bold text-[#1F2937]">
-                    {selectedOrder.buyer ?? t('orders.unknownBuyer')}
+                    {buyerHeadline(t, selectedOrder)}
                   </p>
-                  <p className="mt-0.5 text-xs text-[#6B7280]">{selectedOrder.phone}</p>
-                  <p className="text-xs text-[#6B7280]">{selectedOrder.address}</p>
-                  <p className="text-xs text-[#9CA3AF]">{selectedOrder.region}</p>
+                  {selectedOrder.buyerHidden ? (
+                    <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+                  ) : (
+                    <>
+                      <p className="mt-0.5 text-xs text-[#6B7280]">{selectedOrder.phone}</p>
+                      <p className="text-xs text-[#6B7280]">{selectedOrder.address}</p>
+                      <p className="text-xs text-[#9CA3AF]">{selectedOrder.region}</p>
+                    </>
+                  )}
                 </section>
 
                 <Separator className="my-4 bg-[#E8E6E1]" />

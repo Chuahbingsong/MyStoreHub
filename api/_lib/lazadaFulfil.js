@@ -3,6 +3,7 @@ import { LAZADA_APP_KEY, generateSign, getValidLazadaToken } from './lazada.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { COUNTRY_GATEWAYS, loadShopCredentials, collapseStatuses, lazadaCancelFields } from './lazadaSync.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
+import { retryOnRateLimit, rateLimitFailureNote, rateLimitSuccessNote } from './lazadaRateLimit.js';
 
 // Lazada fulfilment writes (pack, ready-to-ship, buyer-cancel decisions) and
 // the label fetch, dispatched from api/lazada.js's ?action= branches. A _lib
@@ -47,15 +48,18 @@ export class LazadaStepError extends Error {
  * expiry — this module must therefore only ever run server-side (Vercel), never
  * from a local script: Lazada rotates the refresh token on use, so a refresh
  * from anywhere else would strand production's stored token.
+ *
+ * `rateLimit` bounds and counts ApiCallLimit retries for every lazadaCall made
+ * with this context (deadline: never wait past it; retries: for the summary).
  */
-export async function getLazadaContext(store) {
+export async function getLazadaContext(store, { deadline = Infinity } = {}) {
   const { sellerId, country } = await loadShopCredentials(store);
   const host = COUNTRY_GATEWAYS[country];
   if (!host) {
     throw new LazadaStepError('context', `No Lazada API gateway known for country "${country}" (seller ${sellerId})`);
   }
   const accessToken = await getValidLazadaToken(sellerId);
-  return { store, sellerId, country, host, accessToken };
+  return { store, sellerId, country, host, accessToken, rateLimit: { deadline, retries: 0 } };
 }
 
 /* ------------------------------- Requests ------------------------------ */
@@ -70,47 +74,57 @@ export async function getLazadaContext(store) {
  * callers that write must still check result.success via requireResult().
  */
 export async function lazadaCall(ctx, path, params, { method = 'GET', step }) {
-  const signedParams = {
-    app_key: LAZADA_APP_KEY,
-    access_token: ctx.accessToken,
-    sign_method: 'sha256',
-    timestamp: String(Date.now()),
-    ...params,
-  };
-  const sign = generateSign(path, signedParams);
-  const query = new URLSearchParams({ ...signedParams, sign }).toString();
+  // ApiCallLimit is refused at Lazada's gateway before the API runs, so even a
+  // write is safe to resend (lazadaRateLimit.js); each attempt is re-signed
+  // with a fresh timestamp. Network errors and non-JSON bodies still throw at
+  // once — those may have reached the API, so they are never resent here.
+  const { response, body, rateLimitRetries } = await retryOnRateLimit(
+    async () => {
+      const signedParams = {
+        app_key: LAZADA_APP_KEY,
+        access_token: ctx.accessToken,
+        sign_method: 'sha256',
+        timestamp: String(Date.now()),
+        ...params,
+      };
+      const sign = generateSign(path, signedParams);
+      const query = new URLSearchParams({ ...signedParams, sign }).toString();
 
-  let response;
-  let text;
-  try {
-    response =
-      method === 'GET'
-        ? await fetch(`${ctx.host}${path}?${query}`)
-        : await fetch(`${ctx.host}${path}`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-            body: query,
-          });
-    text = await response.text();
-  } catch (err) {
-    throw new LazadaStepError(step, `Network error calling Lazada ${path}: ${err.message}`);
-  }
+      let res;
+      let text;
+      try {
+        res =
+          method === 'GET'
+            ? await fetch(`${ctx.host}${path}?${query}`)
+            : await fetch(`${ctx.host}${path}`, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+                body: query,
+              });
+        text = await res.text();
+      } catch (err) {
+        throw new LazadaStepError(step, `Network error calling Lazada ${path}: ${err.message}`);
+      }
 
-  let body;
-  try {
-    body = JSON.parse(text);
-  } catch {
-    throw new LazadaStepError(step, `Lazada ${path} returned a non-JSON body (HTTP ${response.status})`, {
-      _unparsed_body: text.slice(0, 500),
-    });
-  }
+      let parsed;
+      try {
+        parsed = JSON.parse(text);
+      } catch {
+        throw new LazadaStepError(step, `Lazada ${path} returned a non-JSON body (HTTP ${res.status})`, {
+          _unparsed_body: text.slice(0, 500),
+        });
+      }
 
-  console.log(`[lazada-fulfil] ${step} ${path} HTTP ${response.status}:`, JSON.stringify(body));
+      console.log(`[lazada-fulfil] ${step} ${path} HTTP ${res.status}:`, JSON.stringify(parsed));
+      return { response: res, body: parsed };
+    },
+    { label: `${step} ${path}`, deadline: ctx.rateLimit?.deadline, stats: ctx.rateLimit }
+  );
 
   if (!response.ok || body.code !== '0') {
     throw new LazadaStepError(
       step,
-      `Lazada ${path} failed (code=${body.code ?? 'none'}, message=${body.message ?? 'none'}, request_id=${body.request_id ?? 'none'})`,
+      `Lazada ${path} failed (code=${body.code ?? 'none'}, message=${body.message ?? 'none'}, request_id=${body.request_id ?? 'none'})${rateLimitFailureNote(body, rateLimitRetries)}`,
       body
     );
   }
@@ -369,7 +383,7 @@ export async function packLazadaOrder(store, orderSn) {
     await updateOrderRow(store.id, orderSn, patch, 'save_order');
 
     const packageIds = packageIdsOf(after);
-    const summary = `Packed ${orderSn}: ${itemIds.length} item(s) -> ${patch.order_status}, package ${packageIds.join(',')}, tracking ${patch.tracking_number}${packError ? ` (pack call reported "${packError.message}" but read-back confirms packed)` : ''}`;
+    const summary = `Packed ${orderSn}: ${itemIds.length} item(s) -> ${patch.order_status}, package ${packageIds.join(',')}, tracking ${patch.tracking_number}${packError ? ` (pack call reported "${packError.message}" but read-back confirms packed)` : ''}${rateLimitSuccessNote(ctx.rateLimit)}`;
     await logSyncComplete(logId, 'success', summary);
     console.log('[lazada-fulfil]', summary);
 
@@ -491,7 +505,7 @@ async function fetchLabelPdf(ctx, packageIds) {
 export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity } = {}) {
   const logId = await logSyncStart(store.id, 'lazada_print_awb');
   try {
-    const ctx = await getLazadaContext(store);
+    const ctx = await getLazadaContext(store, { deadline });
 
     // 1. Live item read -> packages per order.
     const itemsByOrder = new Map();
@@ -575,7 +589,7 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
       .filter((piece) => !piece.packages.some((p) => failedOrderPackages.has(p)))
       .map((piece) => piece.pdf);
 
-    const summary = `Labels: ${printedOrderSns.length}/${orderSns.length} order(s) printed (${printedPackages.size} package(s), ${pdfs.length} PDF(s)), ${failed.length} failed, ${skipped.length} skipped`;
+    const summary = `Labels: ${printedOrderSns.length}/${orderSns.length} order(s) printed (${printedPackages.size} package(s), ${pdfs.length} PDF(s)), ${failed.length} failed, ${skipped.length} skipped${rateLimitSuccessNote(ctx.rateLimit)}`;
     await logSyncComplete(
       logId,
       printedOrderSns.length > 0 ? 'success' : 'error',
@@ -679,7 +693,7 @@ export async function readyToShipLazadaOrder(store, orderSn) {
     const patch = rowPatchFromItems(after, orderSn);
     await updateOrderRow(store.id, orderSn, patch, 'save_order');
 
-    const summary = `Ready to Ship ${orderSn}: package(s) ${packageIds.join(',')} -> ${patch.order_status}${rtsError ? ` (RTS call reported "${rtsError.message}" but read-back confirms)` : ''}`;
+    const summary = `Ready to Ship ${orderSn}: package(s) ${packageIds.join(',')} -> ${patch.order_status}${rtsError ? ` (RTS call reported "${rtsError.message}" but read-back confirms)` : ''}${rateLimitSuccessNote(ctx.rateLimit)}`;
     await logSyncComplete(logId, 'success', summary);
     console.log('[lazada-fulfil]', summary);
 
@@ -734,7 +748,7 @@ export async function decideLazadaBuyerCancel(store, orderSn, decision) {
       // Nothing to decide any more. Record the real state and say so.
       const patch = rowPatchFromItems(before, orderSn);
       await updateOrderRow(store.id, orderSn, patch, 'save_order');
-      const summary = `${decision} ${orderSn}: no open request on Lazada (already resolved) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}`;
+      const summary = `${decision} ${orderSn}: no open request on Lazada (already resolved) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}${rateLimitSuccessNote(ctx.rateLimit)}`;
       await logSyncComplete(logId, 'success', summary);
       return { orderStatus: patch.order_status, cancelState: patch.lazada_cancel_state, alreadyResolved: true };
     }
@@ -805,7 +819,7 @@ export async function decideLazadaBuyerCancel(store, orderSn, decision) {
     const patch = rowPatchFromItems(after, orderSn);
     await updateOrderRow(store.id, orderSn, patch, 'save_order');
 
-    const summary = `${decision} ${orderSn} (reverse ${reverseOrderIds.join(',')}) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}${decideErrors.length ? ` (decide call reported "${decideErrors.map((e) => e.message).join('; ')}" but read-back confirms)` : ''}`;
+    const summary = `${decision} ${orderSn} (reverse ${reverseOrderIds.join(',')}) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}${decideErrors.length ? ` (decide call reported "${decideErrors.map((e) => e.message).join('; ')}" but read-back confirms)` : ''}${rateLimitSuccessNote(ctx.rateLimit)}`;
     await logSyncComplete(logId, 'success', summary);
     console.log('[lazada-fulfil]', summary);
 

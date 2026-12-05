@@ -533,6 +533,7 @@ export default {
     scanAgain: '重新扫描',
     scanAnother: '扫描下一个',
     unknownBuyer: '未知买家',
+    buyerHiddenLazada: '买家信息已被 Lazada 隐藏 —— 请查看运单面单',
     unnamedItem: '未命名商品',
     unknownStatus: '未知',
     fields: {
@@ -672,6 +673,7 @@ export default {
     printAllCount: '打印全部运单（{{count}}）',
     truncated: '仅显示最近 {{count}} 个订单 —— 更早的订单未加载，因此以下计数和搜索不包含它们。',
     unknownBuyer: '未知买家',
+    buyerHiddenLazada: '买家信息已被 Lazada 隐藏 —— 请查看运单面单',
     unnamedItem: '商品',
     copyTracking: '复制运单号',
     viewImage: '查看大图',

@@ -2,6 +2,7 @@ import { LAZADA_APP_KEY, generateSign, getValidLazadaToken, getLazadaTokenHealth
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { acquireSyncLock, logSyncStart, logSyncComplete } from './shopeeSync.js';
 import { selectAllPaged, warnIfAtCap } from './supabaseSelect.js';
+import { retryOnRateLimit, rateLimitFailureNote, rateLimitSuccessNote } from './lazadaRateLimit.js';
 
 // Lazada order sync — sibling to tiktokSync.js's syncTikTokShopOrders and
 // shopeeSync.js's syncStoreOrders, reused by api/lazada.js's ?action=sync and
@@ -364,25 +365,35 @@ function toLazadaIso(date, offsetHours = 8) {
  * CONFIRMED: Lazada reports failures inside HTTP 200s and its success code is
  * the STRING "0", never numeric 0. `body.code !== '0'` is therefore the real
  * signal, not response.ok.
+ *
+ * An ApiCallLimit answer is retried (re-signed, fresh timestamp) by
+ * lazadaRateLimit.js, within `rateLimit.deadline`; `rateLimit.stats` counts the
+ * retries for the run's sync_logs summary.
  */
-async function lazadaGet(host, path, accessToken, params, label) {
-  const signedParams = {
-    app_key: LAZADA_APP_KEY,
-    access_token: accessToken,
-    sign_method: 'sha256',
-    timestamp: String(Date.now()),
-    ...params,
-  };
-  const sign = generateSign(path, signedParams);
-  const url = `${host}${path}?${new URLSearchParams({ ...signedParams, sign }).toString()}`;
+async function lazadaGet(host, path, accessToken, params, label, rateLimit = {}) {
+  const { response, body, rateLimitRetries } = await retryOnRateLimit(
+    async () => {
+      const signedParams = {
+        app_key: LAZADA_APP_KEY,
+        access_token: accessToken,
+        sign_method: 'sha256',
+        timestamp: String(Date.now()),
+        ...params,
+      };
+      const sign = generateSign(path, signedParams);
+      const url = `${host}${path}?${new URLSearchParams({ ...signedParams, sign }).toString()}`;
 
-  const response = await fetch(url);
-  const body = await response.json();
-  console.log(`[lazada-sync] ${label} raw response:`, JSON.stringify(body));
+      const res = await fetch(url);
+      const parsed = await res.json();
+      console.log(`[lazada-sync] ${label} raw response:`, JSON.stringify(parsed));
+      return { response: res, body: parsed };
+    },
+    { label, deadline: rateLimit.deadline, stats: rateLimit.stats }
+  );
 
   if (!response.ok || body.code !== '0') {
     throw new Error(
-      `Lazada ${label} failed (code=${body.code}, message=${body.message ?? 'none'}, request_id=${body.request_id ?? 'none'})`
+      `Lazada ${label} failed (code=${body.code}, message=${body.message ?? 'none'}, request_id=${body.request_id ?? 'none'})${rateLimitFailureNote(body, rateLimitRetries)}`
     );
   }
 
@@ -483,7 +494,7 @@ export async function getLazadaStoresToSync({ userId, storeId } = {}) {
  * detail, so this returns the order objects themselves and no second call is
  * needed for anything except line items.
  */
-async function fetchOrders(host, accessToken, { days, deadline }) {
+async function fetchOrders(host, accessToken, { days, deadline, rateLimitStats }) {
   const updateBefore = toLazadaIso(new Date());
   const updateAfter = toLazadaIso(new Date(Date.now() - days * 24 * 60 * 60 * 1000));
 
@@ -506,7 +517,8 @@ async function fetchOrders(host, accessToken, { days, deadline }) {
         offset: String(offset),
         limit: String(ORDER_LIST_PAGE_SIZE),
       },
-      'orders/get'
+      'orders/get',
+      { deadline, stats: rateLimitStats }
     );
 
     const page = body.data?.orders ?? [];
@@ -539,7 +551,7 @@ async function fetchOrders(host, accessToken, { days, deadline }) {
  * { order_id, order_number, order_items[] } — it is NOT a flat item array — so
  * this returns a Map keyed by String(order_id).
  */
-async function fetchOrderItems(host, accessToken, orderIdBatch) {
+async function fetchOrderItems(host, accessToken, orderIdBatch, rateLimit = {}) {
   console.log('[lazada-sync] fetching items for', orderIdBatch.length, 'orders');
 
   const body = await lazadaGet(
@@ -547,7 +559,8 @@ async function fetchOrderItems(host, accessToken, orderIdBatch) {
     ORDER_ITEMS_PATH,
     accessToken,
     { order_ids: JSON.stringify(orderIdBatch.map(Number)) },
-    'orders/items/get'
+    'orders/items/get',
+    rateLimit
   );
 
   const entries = Array.isArray(body.data) ? body.data : [];
@@ -571,16 +584,23 @@ async function fetchOrderItems(host, accessToken, orderIdBatch) {
 /**
  * Maps one Lazada order (plus its already-fetched items) to an `orders` row.
  *
- * CONFIRMED: buyer PII is MASKED under this app's permission scope —
- * first_name, last_name, phone and address1 all come back masked or empty. So
- * buyer_name, buyer_phone and shipping_address are OMITTED from this object
- * entirely rather than written as masked junk. Omitting a key leaves the column
- * untouched on an upsert-update, the same convention tiktokSync.js uses for
- * Shopee-only columns. city / post_code / country are clean, and city is what
- * feeds `region`.
+ * CONFIRMED (live, 2026-12-05): Lazada masks buyer PII for every Open Platform
+ * app since 2026-07-01 — names, phone and address lines come back as first +
+ * last character with asterisks between (e.g. "A**b"); recipient_info and
+ * delivery_info are empty. Only a Delivery-by-Seller exemption unmasks them,
+ * which this seller (Lazada logistics, dropship) does not qualify for or need:
+ * the AWB label Lazada renders carries the full address.
+ *
+ * buyer_name stores the recipient's name exactly as Lazada returns it (masked),
+ * so the Orders page can show "A**b · Banting" next to its "hidden by Lazada"
+ * note — the only buyer data kept beyond the city. It is always present (null
+ * when Lazada gives none) because a batched upsert NULLs a key some rows lack.
+ * buyer_phone and shipping_address stay OMITTED rather than written as masked
+ * junk; omitting a key leaves the column untouched on an upsert-update.
+ * city / post_code / country are clean, and city is what feeds `region`.
  *
  * Also omitted, because Lazada has no equivalent at all: paid_at, and every
- * Shopee-specific column (package_number, cancel_reason, buyer_message, ...).
+ * Shopee-specific column (cancel_reason, buyer_message, ...).
  */
 function mapOrderToRow(storeId, currency, lazadaOrder, items) {
   const shipping = lazadaOrder.address_shipping ?? {};
@@ -593,6 +613,7 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     platform: 'lazada',
     platform_order_id: String(lazadaOrder.order_id),
     order_status: orderStatus,
+    buyer_name: lazadaBuyerName(lazadaOrder),
     region: shipping.city ?? null,
     total_amount: lazadaOrder.price ?? null,
     currency,
@@ -614,6 +635,19 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     order_created_at: lazadaOrder.created_at ? new Date(lazadaOrder.created_at).toISOString() : null,
     synced_at: new Date().toISOString(),
   };
+}
+
+// The recipient's name as Lazada returns it (masked, e.g. "A**b"): the
+// shipping address's name first, since that is who the parcel goes to, else
+// the account holder's. Never unmasked or guessed at.
+export function lazadaBuyerName(lazadaOrder) {
+  const join = (first, last) => [first, last].map((s) => String(s ?? '').trim()).filter(Boolean).join(' ');
+  const shipping = lazadaOrder?.address_shipping ?? {};
+  return (
+    join(shipping.first_name, shipping.last_name) ||
+    join(lazadaOrder?.customer_first_name, lazadaOrder?.customer_last_name) ||
+    null
+  );
 }
 
 // Lazada's cancel_trigger_time is documented only as a Number. Milliseconds
@@ -897,6 +931,8 @@ async function writeOrderBatch(storeId, currency, lazadaOrders, itemsByOrderId) 
 export async function syncLazadaShopOrders(store, options = {}) {
   const days = options.days ?? DEFAULT_ORDER_TIME_RANGE_DAYS;
   const deadline = options.deadline ?? Date.now() + SYNC_TIME_BUDGET_MS;
+  // ApiCallLimit retries across this run's calls, for the sync_logs summary.
+  const rateLimitStats = { retries: 0 };
 
   // Checked before the lock and sync_logs row on purpose: a disconnected shop
   // whose last access token has also run out can't make a single call, and
@@ -929,13 +965,13 @@ export async function syncLazadaShopOrders(store, options = {}) {
     const accessToken = await getValidLazadaToken(sellerId);
     console.log(`[lazada-sync] [${store.id}] token ready for ${country} (${host}) at ${elapsed()}`);
 
-    const { orders: allOrders, hasMore: listHasMore } = await fetchOrders(host, accessToken, { days, deadline });
+    const { orders: allOrders, hasMore: listHasMore } = await fetchOrders(host, accessToken, { days, deadline, rateLimitStats });
     console.log(
       `[lazada-sync] [${store.id}] fetched ${allOrders.length} order(s) (last ${days}d) at ${elapsed()}, listHasMore=${listHasMore}`
     );
 
     if (allOrders.length === 0) {
-      await logSyncComplete(logId, 'success', 'No orders found in range');
+      await logSyncComplete(logId, 'success', `No orders found in range${rateLimitSuccessNote(rateLimitStats)}`);
       return { storeId: store.id, orders: [], synced: 0, hasMore: listHasMore };
     }
 
@@ -963,7 +999,8 @@ export async function syncLazadaShopOrders(store, options = {}) {
       const itemsByOrderId = await fetchOrderItems(
         host,
         accessToken,
-        batch.map((o) => o.order_id)
+        batch.map((o) => o.order_id),
+        { deadline, stats: rateLimitStats }
       );
       const saved = await writeOrderBatch(store.id, currency, batch, itemsByOrderId);
       savedOrders.push(...saved);
@@ -982,7 +1019,7 @@ export async function syncLazadaShopOrders(store, options = {}) {
       .update({ last_synced_at: new Date().toISOString() })
       .eq('id', store.id);
 
-    const summary = `Synced ${savedOrders.length} orders (${terminalIds.size} already-terminal skipped)${hasMore ? ', more pending' : ''} in ${Date.now() - t0}ms`;
+    const summary = `Synced ${savedOrders.length} orders (${terminalIds.size} already-terminal skipped)${hasMore ? ', more pending' : ''}${rateLimitSuccessNote(rateLimitStats)} in ${Date.now() - t0}ms`;
     await logSyncComplete(logId, 'success', summary);
 
     console.log(
