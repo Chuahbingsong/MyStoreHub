@@ -822,6 +822,7 @@ export default {
       track: 'Track',
       approve: 'Approve',
       reject: 'Reject',
+      readyToShip: 'Ready to Ship',
     },
     flags: {
       waitingForPayment: 'Waiting for payment',
@@ -889,6 +890,10 @@ export default {
       error: 'Failed to arrange shipment.',
       success: 'Shipment arranged — Shopee notified',
       successLazada: 'Packed on Lazada — tracking {{tracking}}',
+    },
+    rts: {
+      error: 'Failed to mark Ready to Ship.',
+      success: 'Marked Ready to Ship on Lazada',
     },
     ship: {
       realOrdersOnly: 'Ship works with real connected orders only.',

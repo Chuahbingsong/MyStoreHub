@@ -763,6 +763,7 @@ export default {
       track: '查看物流',
       approve: '同意',
       reject: '拒绝',
+      readyToShip: '准备发货',
     },
     flags: {
       waitingForPayment: '等待付款',
@@ -827,6 +828,10 @@ export default {
       error: '安排发货失败。',
       success: '已安排发货 —— 已通知 Shopee',
       successLazada: '已在 Lazada 打包 —— 运单号 {{tracking}}',
+    },
+    rts: {
+      error: '标记待发货失败。',
+      success: '已在 Lazada 标记为待发货',
     },
     ship: {
       realOrdersOnly: '发货仅适用于已连接的真实订单。',

@@ -12,7 +12,7 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/lazadaSync.js';
-import { LazadaStepError, packLazadaOrder, fetchLazadaLabels } from './_lib/lazadaFulfil.js';
+import { LazadaStepError, packLazadaOrder, fetchLazadaLabels, readyToShipLazadaOrder } from './_lib/lazadaFulfil.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 
 // Combines what would otherwise be api/lazada/auth.js and
@@ -36,9 +36,10 @@ function handler(req, res) {
   if (action === 'status') return handleStatus(req, res);
   if (action === 'pack') return handlePack(req, res);
   if (action === 'print-awb') return handlePrintAwb(req, res);
+  if (action === 'rts') return handleReadyToShip(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status, pack or print-awb',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status, pack, print-awb or rts',
   });
 }
 
@@ -175,6 +176,21 @@ async function handlePrintAwb(req, res) {
     });
   } catch (err) {
     return sendFulfilError(res, err, { action: 'print-awb' });
+  }
+}
+
+async function handleReadyToShip(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'rts');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const result = await readyToShipLazadaOrder(auth.store, order_sn);
+    return res.status(200).json({ success: true, action: 'rts', order_sn, ...result });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'rts', order_sn });
   }
 }
 

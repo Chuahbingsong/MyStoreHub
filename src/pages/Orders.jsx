@@ -410,6 +410,7 @@ function awbFilename(orderSnList) {
 // the shop's rating, so this app only handles buyer cancellations there.
 const LAZADA_ACTIONS = {
   ship: 'pack',
+  rts: 'rts',
 }
 
 async function postLazadaAction(session, order, action) {
@@ -626,7 +627,7 @@ function ItemThumb({ image, alt, tint, className, onPreview, previewLabel }) {
 // sets differ: no seller-initiated Cancel at all (Lazada counts it against the
 // shop's rating), and Pack is gated on the raw Lazada status the pack API
 // accepts rather than on the tab.
-function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing }) {
+function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onReadyToShip }) {
   const tab = getOrderTab(order)
 
   // Same endpoint shape as Shopee's (printAwbPath picks api/lazada.js), so the
@@ -646,6 +647,29 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
   )
 
   if (tab === 'inprocess') {
+    // Ready to Ship is its own step on Lazada (/order/package/rts), separate
+    // from Pack, and only valid while the order is still `packed` — once it
+    // is ready_to_ship the button goes away. rawStatus, not statusKey: both
+    // packed and ready_to_ship map to the same canonical Packed.
+    if (order.rawStatus === 'packed') {
+      return (
+        <>
+          {printAwbButton('bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={acting}
+            onClick={(e) => {
+              e.stopPropagation()
+              onReadyToShip?.(order)
+            }}
+            className={cn(ACTION_BTN_CLS, grow, 'border-[#E8E6E1] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]')}
+          >
+            {acting ? <Loader2 className="animate-spin" /> : <Truck />} {t('orders.actions.readyToShip')}
+          </Button>
+        </>
+      )
+    }
     return printAwbButton('bg-[#2563EB] text-white hover:bg-[#2563EB]/90')
   }
 
@@ -673,7 +697,7 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
   return null
 }
 
-function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, actingId } = {}) {
+function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId } = {}) {
   if (order.platform === 'Lazada') {
     return renderLazadaActions(t, order, {
       grow: fullWidth ? 'flex-1' : '',
@@ -681,6 +705,7 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
       onPack,
       onPrintAWB,
       printing: printingId === order.id,
+      onReadyToShip,
     })
   }
 
@@ -932,6 +957,7 @@ function OrderCard({
   onPack,
   onCancel,
   onBuyerCancel,
+  onReadyToShip,
   actingId,
 }) {
   const { t } = useTranslation()
@@ -939,7 +965,7 @@ function OrderCard({
   const qtyLabels = useQtyLabels()
   const meta = PLATFORM_META[order.platform]
   const actions = !selectionMode
-    ? renderActions(t, order, { fullWidth: true, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, actingId })
+    ? renderActions(t, order, { fullWidth: true, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId })
     : null
 
   const flagBadges = [
@@ -1749,6 +1775,36 @@ export default function Orders() {
     }
   }
 
+  // Lazada only: hands the packed parcel over (packed -> ready_to_ship). The
+  // server reads the order back before reporting success.
+  async function handleReadyToShip(order) {
+    setActingId(order.id)
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+
+      if (!session) {
+        toast.error(t('orders.loginRequired'))
+        return
+      }
+
+      const { ok, error } = await postOrderAction(session, order, 'rts')
+      if (!ok) {
+        toast.error(error || t('orders.rts.error'))
+        return
+      }
+
+      toast.success(t('orders.rts.success'))
+      await refetchOrders()
+    } catch (err) {
+      console.error('[ready-to-ship] request failed', err)
+      toast.error(describeRequestError(t, err, t('orders.rts.error')))
+    } finally {
+      setActingId(null)
+    }
+  }
+
   async function handleShipOrder(order, { silent = false, skipRefetch = false } = {}) {
     if (!order.platform_order_id || !order.store_id) {
       if (!silent) toast.error(t('orders.ship.realOrdersOnly'))
@@ -2278,6 +2334,7 @@ export default function Orders() {
               onPack={handlePackOrder}
               onCancel={handleCancelOrder}
               onBuyerCancel={handleBuyerCancel}
+              onReadyToShip={handleReadyToShip}
               actingId={actingId}
             />
           ))
@@ -2590,6 +2647,7 @@ export default function Orders() {
                     onPack: handlePackOrder,
                     onCancel: handleCancelOrder,
                     onBuyerCancel: handleBuyerCancel,
+                    onReadyToShip: handleReadyToShip,
                     actingId,
                   })}
                 </SheetFooter>

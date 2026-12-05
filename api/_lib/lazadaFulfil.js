@@ -579,3 +579,103 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
     throw err;
   }
 }
+
+/* ---------------------------- Ready to Ship ---------------------------- */
+
+// Statuses at or past ready_to_ship. Used by the RTS read-back.
+const RTS_OR_LATER = new Set(['ready_to_ship', 'shipped', 'delivered', 'confirmed']);
+
+/**
+ * Marks every `packed` package of one order Ready to Ship
+ * (/order/package/rts, which only accepts packed items), then reads the order
+ * back to decide what happened — same structure and rules as packLazadaOrder.
+ *
+ * Returns { orderStatus, packageIds }. Throws LazadaStepError otherwise.
+ */
+export async function readyToShipLazadaOrder(store, orderSn) {
+  const logId = await logSyncStart(store.id, 'lazada_ready_to_ship');
+  try {
+    const ctx = await getLazadaContext(store);
+
+    const before = (await fetchItemsLive(ctx, [orderSn], 'pre_rts_read')).get(String(orderSn));
+    if (!before || before.length === 0) {
+      throw new LazadaStepError('pre_rts_read', `Lazada returned no items for order ${orderSn}`);
+    }
+    if (before.some((i) => i.need_cancel_confirm === true)) {
+      throw new LazadaStepError(
+        'pre_rts_read',
+        'The buyer has asked to cancel this order — approve or reject the request first.'
+      );
+    }
+
+    const packageIds = packageIdsOf(before.filter((i) => i.status === 'packed'));
+    if (packageIds.length === 0) {
+      const statuses = [...new Set(before.map((i) => i.status))].join(', ');
+      throw new LazadaStepError(
+        'pre_rts_read',
+        `Nothing to mark Ready to Ship — the order's items are ${statuses} on Lazada (only packed items can be).`
+      );
+    }
+
+    let rtsError = null;
+    try {
+      const body = await lazadaCall(
+        ctx,
+        '/order/package/rts',
+        { readyToShipReq: JSON.stringify({ packages: packageIds.map((package_id) => ({ package_id })) }) },
+        { method: 'POST', step: 'ready_to_ship' }
+      );
+      const data = requireResult(body, 'ready_to_ship');
+      const byId = new Map((data.packages ?? []).map((p) => [String(p.package_id), p]));
+      const bad = packageIds
+        .map((id) => byId.get(id) ?? { package_id: id, item_err_code: 'missing', msg: 'not in RTS response' })
+        .filter((p) => String(p.item_err_code) !== '0');
+      if (bad.length > 0) {
+        rtsError = new LazadaStepError(
+          'ready_to_ship',
+          `Lazada did not mark ${bad.length} of ${packageIds.length} package(s) Ready to Ship: ${bad.map((p) => `${p.package_id} ${p.item_err_code} ${p.msg ?? ''}`.trim()).join('; ')}`,
+          body
+        );
+      }
+    } catch (err) {
+      if (!(err instanceof LazadaStepError)) throw err;
+      rtsError = err;
+    }
+
+    const after = (await fetchItemsLive(ctx, [orderSn], 'post_rts_read')).get(String(orderSn));
+    if (!after || after.length === 0) {
+      throw new LazadaStepError(
+        'post_rts_read',
+        `Could not read order ${orderSn} back from Lazada after Ready to Ship — check Seller Center before retrying.${rtsError ? ` RTS call said: ${rtsError.message}` : ''}`,
+        rtsError?.lazadaResponse ?? null
+      );
+    }
+
+    const notReady = packageIds.filter((pkg) => {
+      const items = after.filter((i) => i.package_id === pkg);
+      return items.length === 0 || items.some((i) => !RTS_OR_LATER.has(i.status));
+    });
+    if (notReady.length > 0) {
+      throw new LazadaStepError(
+        rtsError?.step ?? 'post_rts_read',
+        rtsError
+          ? rtsError.message
+          : `Lazada accepted Ready to Ship, but package(s) ${notReady.join(', ')} still show as not ready on read-back.`,
+        rtsError?.lazadaResponse ?? { read_back: after }
+      );
+    }
+
+    const patch = rowPatchFromItems(after, orderSn);
+    await updateOrderRow(store.id, orderSn, patch, 'save_order');
+
+    const summary = `Ready to Ship ${orderSn}: package(s) ${packageIds.join(',')} -> ${patch.order_status}${rtsError ? ` (RTS call reported "${rtsError.message}" but read-back confirms)` : ''}`;
+    await logSyncComplete(logId, 'success', summary);
+    console.log('[lazada-fulfil]', summary);
+
+    return { orderStatus: patch.order_status, packageIds };
+  } catch (err) {
+    console.error(`[lazada-fulfil] ready-to-ship ${orderSn} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `Ready to Ship ${orderSn} failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
