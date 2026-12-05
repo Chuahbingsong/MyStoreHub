@@ -10,6 +10,9 @@ import { getValidLazadaToken } from '../_lib/lazada.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync } from '../_lib/lazadaSync.js';
 import { withCors } from '../_lib/cors.js';
 
+// Offset between Lazada shops' sync starts — see syncLazadaOrderStage.
+const LAZADA_SHOP_STAGGER_MS = 1200;
+
 // Cap the runtime. Vercel Hobby allows up to 60s.
 export const config = { maxDuration: 60 };
 
@@ -210,8 +213,17 @@ async function handler(req, res) {
       if (!storesToSync || storesToSync.length === 0) return;
 
       console.log('[cron/sync-all] syncing orders for', storesToSync.length, 'Lazada store(s)');
+      // Staggered, not simultaneous: every shop shares one Lazada app key and
+      // its call-frequency limit, and starting them in the same instant is
+      // what tripped ApiCallLimit on both shops' first orders/get. Still
+      // concurrent after the offset, so the cron's time budget barely moves;
+      // lazadaRateLimit.js retries whatever collisions remain.
       const outcomes = await Promise.allSettled(
-        storesToSync.map((store) => syncLazadaShopOrders(store, { deadline }))
+        storesToSync.map((store, i) =>
+          new Promise((resolve) => setTimeout(resolve, i * LAZADA_SHOP_STAGGER_MS)).then(() =>
+            syncLazadaShopOrders(store, { deadline })
+          )
+        )
       );
       outcomes.forEach((outcome, i) => {
         if (outcome.status === 'rejected') {
