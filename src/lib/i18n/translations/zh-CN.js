@@ -832,6 +832,7 @@ export default {
       error: '安排发货失败。',
       success: '已安排发货 —— 已通知 Shopee',
       successLazada: '已在 Lazada 打包 —— 运单号 {{tracking}}',
+      successTikTok: '已在 TikTok 安排发货 —— 运单号 {{tracking}}',
     },
     rts: {
       error: '标记待发货失败。',

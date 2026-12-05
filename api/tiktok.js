@@ -10,6 +10,7 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncTikTokShopOrders, getTikTokStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/tiktokSync.js';
+import { TikTokStepError, packTikTokOrder } from './_lib/tiktokFulfil.js';
 
 // Combines what used to be api/tiktok/auth.js and api/tiktok/callback.js into
 // one Vercel function (dispatched on ?action=) to stay under the Hobby plan's
@@ -21,6 +22,8 @@ import { syncTikTokShopOrders, getTikTokStoresToSync, SYNC_TIME_BUDGET_MS } from
 // ?action=sync exposes tiktokSync.js's order sync the same way — kept behind
 // this existing function rather than a new one (api/shopee/sync.js mirrors
 // this same "sync logic lives in _lib, function just dispatches" shape).
+// ?action=pack (and the other fulfilment actions) dispatch the same way into
+// _lib/tiktokFulfil.js — no new functions, the project is at the cap.
 export const config = { maxDuration: 60 };
 
 export default withCors(handler);
@@ -31,8 +34,100 @@ function handler(req, res) {
   if (action === 'auth') return handleAuth(req, res);
   if (action === 'callback') return handleCallback(req, res);
   if (action === 'sync') return handleSync(req, res);
+  if (action === 'pack') return handlePack(req, res);
 
-  return res.status(400).json({ error: 'Unknown or missing action. Use ?action=auth, ?action=callback or ?action=sync' });
+  return res.status(400).json({ error: 'Unknown or missing action. Use ?action=auth, callback, sync or pack' });
+}
+
+/* ------------------------------ Fulfilment ------------------------------ */
+
+/**
+ * Shared front half of every fulfilment action: POST only, a verified
+ * Supabase session, and a store_id that is a TikTok store owned by that user.
+ * Writes the error response itself and returns null on any failure.
+ */
+async function authorizeTikTokStore(req, res, label) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    res.status(405).json({ success: false, error: 'Method not allowed' });
+    return null;
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) {
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error(`[tiktok/${label}] auth verification failed`, authError);
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const { store_id } = req.body ?? {};
+  if (!store_id) {
+    res.status(400).json({ success: false, error: 'store_id is required' });
+    return null;
+  }
+
+  const { data: store, error: storeError } = await supabaseAdmin
+    .from('stores')
+    .select('*')
+    .eq('id', store_id)
+    .eq('platform', 'tiktok')
+    .maybeSingle();
+
+  if (storeError) {
+    console.error(`[tiktok/${label}] failed to load store`, storeError);
+    res.status(500).json({ success: false, error: 'Failed to load store from Supabase' });
+    return null;
+  }
+  if (!store) {
+    res.status(404).json({ success: false, error: 'No matching TikTok store found' });
+    return null;
+  }
+  if (store.user_id !== user.id) {
+    res.status(403).json({ success: false, error: 'Forbidden' });
+    return null;
+  }
+
+  return { user, store };
+}
+
+// Same failure body shape as api/lazada.js and api/shopee/order-action.js, so
+// the Orders page's error handling reads every platform alike.
+// tiktok_response carries TikTok's full payload for the console.
+function sendFulfilError(res, err, extra = {}) {
+  const step = err instanceof TikTokStepError ? err.step : 'unknown';
+  if (!(err instanceof TikTokStepError)) console.error(err);
+  return res.status(502).json({
+    success: false,
+    step,
+    error: err.message,
+    tiktok_response: err instanceof TikTokStepError ? err.tiktokResponse : null,
+    ...extra,
+  });
+}
+
+async function handlePack(req, res) {
+  const auth = await authorizeTikTokStore(req, res, 'pack');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const result = await packTikTokOrder(auth.store, order_sn);
+    return res.status(200).json({ success: true, action: 'pack', order_sn, ...result });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'pack', order_sn });
+  }
 }
 
 async function handleSync(req, res) {

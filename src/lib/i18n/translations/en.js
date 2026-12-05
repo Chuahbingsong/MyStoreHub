@@ -894,6 +894,7 @@ export default {
       error: 'Failed to arrange shipment.',
       success: 'Shipment arranged — Shopee notified',
       successLazada: 'Packed on Lazada — tracking {{tracking}}',
+      successTikTok: 'Shipment arranged on TikTok — tracking {{tracking}}',
     },
     rts: {
       error: 'Failed to mark Ready to Ship.',

@@ -91,7 +91,7 @@ function warnIfUnknownStatus(rawStatus, orderId) {
  * 'tiktok'. Every TikTok API call needs shop_cipher alongside the access
  * token — TikTok rejects requests without it — so this runs first.
  */
-async function loadShopCredentials(store) {
+export async function loadShopCredentials(store) {
   const { data: shop, error } = await supabaseAdmin
     .from('tiktok_shops')
     .select('shop_id, shop_cipher')
@@ -265,7 +265,13 @@ function mapOrderToRow(storeId, tiktokOrder) {
     payment_method: tiktokOrder.payment_method_name ?? payment.payment_method ?? null,
     courier_name: tiktokOrder.shipping_provider_name ?? tiktokOrder.delivery_option_name ?? null,
     tracking_number: tiktokOrder.tracking_number ?? tiktokOrder.packages?.[0]?.tracking_number ?? null,
-    // Shopee-specific columns (package_number, buyer_cancel_reason, cancel_by,
+    // First package id: Scan matches on it, and fulfilment reads packages
+    // live anyway (an order can have several). Set on every row, never
+    // conditionally omitted: a batch upsert NULLs keys missing from any one
+    // row (supabase-js defaultToNull), so omission isn't "leave untouched"
+    // here. An order only lacks a package before payment.
+    package_number: tiktokOrder.packages?.[0]?.id ? String(tiktokOrder.packages[0].id) : null,
+    // Shopee-specific columns (buyer_cancel_reason, cancel_by,
     // cancel_reason, etc.) are intentionally omitted from this object rather
     // than set to null — omitting a key leaves it untouched on upsert-update,
     // same convention shopeeSync.js's mapOrderToRow uses for tracking_number.

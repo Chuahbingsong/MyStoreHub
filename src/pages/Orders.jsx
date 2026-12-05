@@ -415,13 +415,28 @@ const LAZADA_ACTIONS = {
   reject_buyer_cancel: 'buyer-cancel',
 }
 
-async function postLazadaAction(session, order, action) {
-  const lazadaAction = LAZADA_ACTIONS[action]
-  if (!lazadaAction) {
-    return { ok: false, error: `“${action}” is not available for Lazada orders in this app.`, data: {} }
+// TikTok's live on api/tiktok.js the same way. 'ship' is Ship Package
+// (arrange shipment) — on TikTok that single call is the whole of Pack; there
+// is no separate ready-to-ship step. No seller-initiated cancel here either.
+const TIKTOK_ACTIONS = {
+  ship: 'pack',
+}
+
+// Display label (order.platform) -> the api/<slug>.js function and its
+// ?action= names.
+const ACTION_ENDPOINTS = {
+  Lazada: { slug: 'lazada', actions: LAZADA_ACTIONS },
+  TikTok: { slug: 'tiktok', actions: TIKTOK_ACTIONS },
+}
+
+async function postPlatformAction(session, order, action) {
+  const { slug, actions } = ACTION_ENDPOINTS[order.platform]
+  const platformAction = actions[action]
+  if (!platformAction) {
+    return { ok: false, error: `“${action}” is not available for ${order.platform} orders in this app.`, data: {} }
   }
 
-  const res = await fetch(apiUrl(`/api/lazada?action=${lazadaAction}`), {
+  const res = await fetch(apiUrl(`/api/${slug}?action=${platformAction}`), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${session.access_token}`,
@@ -431,7 +446,7 @@ async function postLazadaAction(session, order, action) {
       store_id: order.store_id,
       order_sn: order.platform_order_id,
       // Only read by ?action=buyer-cancel.
-      ...(lazadaAction === 'buyer-cancel'
+      ...(platformAction === 'buyer-cancel'
         ? { decision: action === 'accept_buyer_cancel' ? 'accept' : 'reject' }
         : {}),
     }),
@@ -440,7 +455,7 @@ async function postLazadaAction(session, order, action) {
 
   if (!res.ok || !data.success) {
     console.log(
-      `[lazada-action] ${lazadaAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
+      `[${slug}-action] ${platformAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
       '\nerror:',
       data.error,
       '\nfull response:',
@@ -453,7 +468,7 @@ async function postLazadaAction(session, order, action) {
 
 async function postOrderAction(session, order, action) {
   // order.platform is the display label (PLATFORM_LABELS), not the raw slug.
-  if (order.platform === 'Lazada') return postLazadaAction(session, order, action)
+  if (ACTION_ENDPOINTS[order.platform]) return postPlatformAction(session, order, action)
 
   const res = await fetch(apiUrl('/api/shopee/order-action'), {
     method: 'POST',
@@ -752,6 +767,31 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
   return null
 }
 
+// TikTok's buttons. Pack = Ship Package (arrange shipment); there is no
+// Ready to Ship step on TikTok, and no seller-initiated Cancel. Gated on the
+// raw TikTok status the ship API accepts, like Lazada's.
+function renderTikTokActions(t, order, { grow, acting, onPack }) {
+  const tab = getOrderTab(order)
+
+  if (tab === 'new' && order.rawStatus === 'AWAITING_SHIPMENT') {
+    return (
+      <Button
+        size="sm"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPack?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : <Package />} {t('orders.actions.pack')}
+      </Button>
+    )
+  }
+
+  return null
+}
+
 function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId } = {}) {
   if (order.platform === 'Lazada') {
     return renderLazadaActions(t, order, {
@@ -765,21 +805,24 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
     })
   }
 
-  // TikTok orders are read-only for now: Pack/Cancel/Approve/Reject all go
-  // through postOrderAction, which only knows Shopee and Lazada, and Print
-  // AWB has no TikTok endpoint.
-  //
-  // Website orders have no actions for a DIFFERENT reason, and it is not a
-  // missing integration: catsplaytoy.com parcels are packed and labelled by
+  if (order.platform === 'TikTok') {
+    return renderTikTokActions(t, order, {
+      grow: fullWidth ? 'flex-1' : '',
+      acting: actingId === order.id,
+      onPack,
+    })
+  }
+
+  // Website orders have no actions, and it is not a missing integration: catsplaytoy.com parcels are packed and labelled by
   // hand on purpose. There is no AWB to print (PRINTABLE_PLATFORMS in
   // src/lib/awb.js is Shopee-only) and nothing to ship_order against, so the
   // card deliberately shows no buttons rather than buttons that would fail.
   // Status changes arrive from the site's own webhook instead.
   //
   // order.platform is the display label set in mapSupabaseOrder
-  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Website', not the
-  // raw 'tiktok'/'website' platform column values.
-  if (order.platform === 'TikTok' || order.platform === 'Website') {
+  // (PLATFORM_LABELS), so this compares against 'Website', not the raw
+  // 'website' platform column value.
+  if (order.platform === 'Website') {
     return null
   }
 
@@ -1832,13 +1875,15 @@ export default function Orders() {
         return
       }
 
-      // Lazada's success is the server's read-back, which carries the
-      // tracking number Lazada allocated — show it so the seller can match
-      // the parcel.
+      // Lazada's and TikTok's success is the server's read-back, which
+      // carries the tracking number the platform allocated — show it so the
+      // seller can match the parcel.
       toast.success(
         order.platform === 'Lazada'
           ? t('orders.pack.successLazada', { tracking: data?.trackingNumber ?? '—' })
-          : t('orders.pack.success')
+          : order.platform === 'TikTok'
+            ? t('orders.pack.successTikTok', { tracking: data?.trackingNumber ?? '—' })
+            : t('orders.pack.success')
       )
       await refetchOrders()
     } catch (err) {
