@@ -153,6 +153,9 @@ export const TIKTOK_STATUS_MAP = {
 export const LAZADA_STATUS_MAP = {
   unpaid: STATUS.UNPAID,
   pending: STATUS.TO_PACK,
+  // Package recreated via /order/package/repack — packable again, exactly
+  // like pending (see STATUS_PROGRESS_RANK in api/_lib/lazadaSync.js).
+  repacked: STATUS.TO_PACK,
   // 'Completed', NOT 'To Pack' — do not "fix" this back without new evidence.
   //
   // `confirmed` is an order/payment-level state, not a fulfilment state. It is
@@ -267,13 +270,23 @@ function websiteRefundStatusKey(options) {
  * @param rawStatus the platform's own status value, stored verbatim by the
  *   sync jobs (see api/_lib/shopeeSync.js and friends)
  * @param options per-order fields needed by the few statuses a static table
- *   can't resolve. Today that is only `shippedAt` (orders.shipped_at), for
- *   website 'refunded' — see websiteRefundStatusKey above. Callers that have
- *   the row should always pass it; it is ignored for every other status.
+ *   can't resolve: `shippedAt` (orders.shipped_at), for website 'refunded' —
+ *   see websiteRefundStatusKey above — and `lazadaCancelState`
+ *   (orders.lazada_cancel_state). Callers that have the row should always
+ *   pass both; each is ignored where it doesn't apply.
  */
 export function statusKeyFor(platform, rawStatus, options = undefined) {
   if (platform === 'website' && rawStatus === 'refunded') {
     return websiteRefundStatusKey(options)
+  }
+
+  // Lazada leaves the item status unchanged (e.g. `packed`) while a buyer's
+  // cancellation is open, and flags it separately — see
+  // supabase/lazada_buyer_cancel_migration.sql. Either open state is
+  // Shopee's IN_CANCEL equivalent and belongs in Cancel Requests, never in
+  // a tab that offers Pack/Print/Ready to Ship on a parcel being cancelled.
+  if (platform === 'lazada' && options?.lazadaCancelState) {
+    return STATUS.CANCEL_REQUESTED
   }
 
   return RAW_STATUS_MAP_BY_PLATFORM[platform]?.[rawStatus] ?? null

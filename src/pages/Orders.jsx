@@ -42,6 +42,7 @@ import {
   logPrintAwbFailure,
   PRINTABLE_PLATFORMS,
   printAwbErrorMessage,
+  printAwbPath,
 } from '@/lib/awb'
 import {
   confirmPendingAwbPrint,
@@ -402,7 +403,58 @@ function awbFilename(orderSnList) {
     : `AWB-${orderSnList.length}-orders.pdf`
 }
 
+// Lazada's fulfilment actions all live on api/lazada.js (?action=...), the
+// project being at the serverless-function cap. 'ship' is the Pack button's
+// action name on Shopee and means the same thing here: pack the order.
+// Seller-initiated cancel is deliberately absent — Lazada counts it against
+// the shop's rating, so this app only handles buyer cancellations there.
+const LAZADA_ACTIONS = {
+  ship: 'pack',
+  rts: 'rts',
+  accept_buyer_cancel: 'buyer-cancel',
+  reject_buyer_cancel: 'buyer-cancel',
+}
+
+async function postLazadaAction(session, order, action) {
+  const lazadaAction = LAZADA_ACTIONS[action]
+  if (!lazadaAction) {
+    return { ok: false, error: `“${action}” is not available for Lazada orders in this app.`, data: {} }
+  }
+
+  const res = await fetch(apiUrl(`/api/lazada?action=${lazadaAction}`), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      store_id: order.store_id,
+      order_sn: order.platform_order_id,
+      // Only read by ?action=buyer-cancel.
+      ...(lazadaAction === 'buyer-cancel'
+        ? { decision: action === 'accept_buyer_cancel' ? 'accept' : 'reject' }
+        : {}),
+    }),
+  })
+  const data = await res.json().catch(() => ({}))
+
+  if (!res.ok || !data.success) {
+    console.log(
+      `[lazada-action] ${lazadaAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
+      '\nerror:',
+      data.error,
+      '\nfull response:',
+      JSON.stringify(data, null, 2)
+    )
+  }
+
+  return { ok: res.ok && data.success, error: data.error, data }
+}
+
 async function postOrderAction(session, order, action) {
+  // order.platform is the display label (PLATFORM_LABELS), not the raw slug.
+  if (order.platform === 'Lazada') return postLazadaAction(session, order, action)
+
   const res = await fetch(apiUrl('/api/shopee/order-action'), {
     method: 'POST',
     headers: {
@@ -439,6 +491,7 @@ function mapSupabaseOrder(row, storeNames) {
   // ignored for every other platform and status.
   const mappedStatusKey = statusKeyFor(row.platform, row.order_status, {
     shippedAt: row.shipped_at,
+    lazadaCancelState: row.lazada_cancel_state,
   })
 
   // Never let an unrecognized status make the order vanish: fall back to the
@@ -520,6 +573,10 @@ function mapSupabaseOrder(row, storeNames) {
     buyerCancelReason: row.buyer_cancel_reason || undefined,
     cancelReason: row.cancel_reason || undefined,
     cancelBy: row.cancel_by || undefined,
+    // Lazada only: 'awaiting_seller' (Approve/Reject due) or 'accepted_pending'
+    // (approved, Lazada finishing it), and when Lazada auto-cancels.
+    lazadaCancelState: row.lazada_cancel_state || undefined,
+    cancelDeadline: row.lazada_cancel_deadline || null,
     // Buyer's own checkout note. Auto-pack skips any order with one (see
     // api/_lib/autoPack.js) — surfaced prominently here since it's the reason
     // a human needs to pack the order instead.
@@ -580,11 +637,124 @@ function ItemThumb({ image, alt, tint, className, onPreview, previewLabel }) {
 // `t` is threaded in rather than read from a hook: this is a plain function,
 // not a component, and it is also called in a boolean position (`renderActions(...) &&`)
 // where a hook would be illegal.
-function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, actingId } = {}) {
-  // TikTok and Lazada orders are read-only for now: Pack/Cancel/Approve/
-  // Reject all go through postOrderAction -> POST /api/shopee/order-action,
-  // and Print AWB goes through /api/shopee/print-awb — both Shopee-only
-  // endpoints that don't know about TikTok/Lazada shops or tokens at all.
+// Lazada's buttons. Kept apart from the Shopee branches below because the
+// sets differ: no seller-initiated Cancel at all (Lazada counts it against the
+// shop's rating), and Pack is gated on the raw Lazada status the pack API
+// accepts rather than on the tab.
+function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onReadyToShip, onBuyerCancel }) {
+  const tab = getOrderTab(order)
+
+  // Same neutral, identical styling as Shopee's Approve/Reject (see
+  // renderActions) so neither reads as the default. Only while Lazada is
+  // waiting on the seller: once approved ('accepted_pending') there is
+  // nothing left to decide, so the card shows no buttons.
+  if (tab === 'cancelRequests') {
+    if (order.lazadaCancelState !== 'awaiting_seller') return null
+    const decisionButton = (decision, labelText) => (
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onBuyerCancel?.(order, decision)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'border-[#E8E6E1] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : null} {labelText}
+      </Button>
+    )
+    return (
+      <>
+        {decisionButton('accept', t('orders.actions.approve'))}
+        {decisionButton('reject', t('orders.actions.reject'))}
+      </>
+    )
+  }
+
+  // Same endpoint shape as Shopee's (printAwbPath picks api/lazada.js), so the
+  // Orders page's print handlers are shared. A label exists from `packed` on.
+  const printAwbButton = (className) => (
+    <Button
+      size="sm"
+      disabled={printing}
+      onClick={(e) => {
+        e.stopPropagation()
+        onPrintAWB?.(order)
+      }}
+      className={cn(ACTION_BTN_CLS, grow, className)}
+    >
+      {printing ? <Loader2 className="animate-spin" /> : <Printer />} {t('orders.actions.printAwb')}
+    </Button>
+  )
+
+  if (tab === 'inprocess') {
+    // Ready to Ship is its own step on Lazada (/order/package/rts), separate
+    // from Pack, and only valid while the order is still `packed` — once it
+    // is ready_to_ship the button goes away. rawStatus, not statusKey: both
+    // packed and ready_to_ship map to the same canonical Packed.
+    if (order.rawStatus === 'packed') {
+      return (
+        <>
+          {printAwbButton('bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+          <Button
+            size="sm"
+            variant="outline"
+            disabled={acting}
+            onClick={(e) => {
+              e.stopPropagation()
+              onReadyToShip?.(order)
+            }}
+            className={cn(ACTION_BTN_CLS, grow, 'border-[#E8E6E1] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]')}
+          >
+            {acting ? <Loader2 className="animate-spin" /> : <Truck />} {t('orders.actions.readyToShip')}
+          </Button>
+        </>
+      )
+    }
+    return printAwbButton('bg-[#2563EB] text-white hover:bg-[#2563EB]/90')
+  }
+
+  // Reprint, as on Shopee — confirmed live for shipped/delivered packages.
+  if (tab === 'shipped') {
+    return printAwbButton('bg-gray-200 text-[#1F2937] hover:bg-gray-300')
+  }
+
+  if (tab === 'new' && order.statusKey === STATUS.TO_PACK) {
+    return (
+      <Button
+        size="sm"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPack?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : <Package />} {t('orders.actions.pack')}
+      </Button>
+    )
+  }
+
+  return null
+}
+
+function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId } = {}) {
+  if (order.platform === 'Lazada') {
+    return renderLazadaActions(t, order, {
+      grow: fullWidth ? 'flex-1' : '',
+      acting: actingId === order.id,
+      onPack,
+      onPrintAWB,
+      printing: printingId === order.id,
+      onReadyToShip,
+      onBuyerCancel,
+    })
+  }
+
+  // TikTok orders are read-only for now: Pack/Cancel/Approve/Reject all go
+  // through postOrderAction, which only knows Shopee and Lazada, and Print
+  // AWB has no TikTok endpoint.
   //
   // Website orders have no actions for a DIFFERENT reason, and it is not a
   // missing integration: catsplaytoy.com parcels are packed and labelled by
@@ -594,9 +764,9 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
   // Status changes arrive from the site's own webhook instead.
   //
   // order.platform is the display label set in mapSupabaseOrder
-  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Lazada'/'Website',
-  // not the raw 'tiktok'/'lazada'/'website' platform column values.
-  if (order.platform === 'TikTok' || order.platform === 'Lazada' || order.platform === 'Website') {
+  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Website', not the
+  // raw 'tiktok'/'website' platform column values.
+  if (order.platform === 'TikTok' || order.platform === 'Website') {
     return null
   }
 
@@ -830,6 +1000,7 @@ function OrderCard({
   onPack,
   onCancel,
   onBuyerCancel,
+  onReadyToShip,
   actingId,
 }) {
   const { t } = useTranslation()
@@ -837,7 +1008,7 @@ function OrderCard({
   const qtyLabels = useQtyLabels()
   const meta = PLATFORM_META[order.platform]
   const actions = !selectionMode
-    ? renderActions(t, order, { fullWidth: true, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, actingId })
+    ? renderActions(t, order, { fullWidth: true, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId })
     : null
 
   const flagBadges = [
@@ -854,6 +1025,18 @@ function OrderCard({
     order.statusKey === STATUS.UNPAID && (
       <span key="unpaid" className={cn(BADGE_CLS, 'bg-gray-200 text-gray-600')}>
         {t('orders.flags.waitingForPayment')}
+      </span>
+    ),
+    // Lazada auto-cancels an unanswered request at cancel_trigger_time — the
+    // seller needs to see that deadline next to Approve/Reject.
+    order.lazadaCancelState === 'awaiting_seller' && order.cancelDeadline && (
+      <span key="cancel-deadline" className={cn(BADGE_CLS, 'bg-red-500/15 text-red-700')}>
+        {t('orders.flags.autoCancelsAt', { date: formatDateTime(order.cancelDeadline) })}
+      </span>
+    ),
+    order.lazadaCancelState === 'accepted_pending' && (
+      <span key="cancel-accepted" className={cn(BADGE_CLS, 'bg-gray-200 text-gray-600')}>
+        {t('orders.flags.cancelAcceptedPending')}
       </span>
     ),
     order.awbPrinted && (
@@ -1405,7 +1588,7 @@ export default function Orders() {
         return
       }
 
-      const res = await fetch(apiUrl('/api/shopee/print-awb'), {
+      const res = await fetch(apiUrl(printAwbPath(order.platform)), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
@@ -1502,6 +1685,8 @@ export default function Orders() {
     }
     const { storeId, sameStoreOrders, realOrders } = selection
     const orderSnList = sameStoreOrders.map((order) => order.platform_order_id)
+    // One store per request, so one platform: the first selected order's.
+    const endpoint = printAwbPath(sameStoreOrders[0].platform)
 
     setBulkPrinting(true)
     try {
@@ -1514,7 +1699,7 @@ export default function Orders() {
         return
       }
 
-      const res = await fetch(apiUrl('/api/shopee/print-awb'), {
+      const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
@@ -1622,17 +1807,54 @@ export default function Orders() {
         return
       }
 
-      const { ok, error } = await postOrderAction(session, order, 'ship')
+      const { ok, error, data } = await postOrderAction(session, order, 'ship')
       if (!ok) {
         toast.error(error || t('orders.pack.error'))
         return
       }
 
-      toast.success(t('orders.pack.success'))
+      // Lazada's success is the server's read-back, which carries the
+      // tracking number Lazada allocated — show it so the seller can match
+      // the parcel.
+      toast.success(
+        order.platform === 'Lazada'
+          ? t('orders.pack.successLazada', { tracking: data?.trackingNumber ?? '—' })
+          : t('orders.pack.success')
+      )
       await refetchOrders()
     } catch (err) {
       console.error('[pack-order] request failed', err)
       toast.error(describeRequestError(t, err, t('orders.pack.error')))
+    } finally {
+      setActingId(null)
+    }
+  }
+
+  // Lazada only: hands the packed parcel over (packed -> ready_to_ship). The
+  // server reads the order back before reporting success.
+  async function handleReadyToShip(order) {
+    setActingId(order.id)
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+
+      if (!session) {
+        toast.error(t('orders.loginRequired'))
+        return
+      }
+
+      const { ok, error } = await postOrderAction(session, order, 'rts')
+      if (!ok) {
+        toast.error(error || t('orders.rts.error'))
+        return
+      }
+
+      toast.success(t('orders.rts.success'))
+      await refetchOrders()
+    } catch (err) {
+      console.error('[ready-to-ship] request failed', err)
+      toast.error(describeRequestError(t, err, t('orders.rts.error')))
     } finally {
       setActingId(null)
     }
@@ -2167,6 +2389,7 @@ export default function Orders() {
               onPack={handlePackOrder}
               onCancel={handleCancelOrder}
               onBuyerCancel={handleBuyerCancel}
+              onReadyToShip={handleReadyToShip}
               actingId={actingId}
             />
           ))
@@ -2479,6 +2702,7 @@ export default function Orders() {
                     onPack: handlePackOrder,
                     onCancel: handleCancelOrder,
                     onBuyerCancel: handleBuyerCancel,
+                    onReadyToShip: handleReadyToShip,
                     actingId,
                   })}
                 </SheetFooter>

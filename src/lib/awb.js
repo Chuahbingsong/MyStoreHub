@@ -1,4 +1,4 @@
-// Shared helpers for printing Shopee AWB labels.
+// Shared helpers for printing Shopee and Lazada AWB labels.
 import { Capacitor } from '@capacitor/core'
 import { Filesystem, Directory } from '@capacitor/filesystem'
 import { FileOpener } from '@capacitor-community/file-opener'
@@ -6,12 +6,27 @@ import { apiUrl } from '@/lib/apiBase'
 
 // Platforms whose orders this app can actually print a label for — read by
 // both the "Print All AWB" count (Orders.jsx) and the print flow itself
-// (BulkPrint.jsx) so the two never drift apart. TikTok and Lazada orders are
-// deliberately excluded: TikTok's label API is only reachable in the narrow
-// window between packing and courier pickup, and Lazada's document endpoint
-// returns an HTML label rather than the PDF this app's print pipeline
-// expects. Add a platform here once its own print-awb endpoint is wired up.
-export const PRINTABLE_PLATFORMS = ['shopee']
+// (BulkPrint.jsx) so the two never drift apart. Lazada's
+// /order/package/document/get `file` field is an HTML iframe wrapper, so
+// api/_lib/lazadaFulfil.js downloads the real PDF from the signed `pdf_url`
+// instead and checks it (%PDF magic, parses, one page per package) before
+// returning it in the same shape as Shopee's. TikTok is still excluded: its
+// label API is only reachable in the narrow window between packing and
+// courier pickup. Add a platform here once its own print-awb endpoint is
+// wired up (and route it in printAwbPath below).
+export const PRINTABLE_PLATFORMS = ['shopee', 'lazada']
+
+/**
+ * The print-awb endpoint for a platform (raw slug or display label, any case).
+ * Both return the same response shapes, so everything after the fetch is
+ * shared. Lazada's lives on api/lazada.js because the project is at the
+ * serverless-function cap.
+ */
+export function printAwbPath(platform) {
+  return String(platform ?? '').toLowerCase() === 'lazada'
+    ? '/api/lazada?action=print-awb'
+    : '/api/shopee/print-awb'
+}
 
 // Browsers throttle or block a burst of downloads fired back to back.
 export const DOWNLOAD_STAGGER_MS = 800

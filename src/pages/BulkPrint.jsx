@@ -21,6 +21,7 @@ import {
   logPrintAwbFailure,
   PRINTABLE_PLATFORMS,
   printAwbErrorMessage,
+  printAwbPath,
   slugify,
 } from '@/lib/awb'
 import {
@@ -30,9 +31,20 @@ import {
   usePendingAwbPrint,
 } from '@/lib/awbPrintPrompt'
 
-// Raw Shopee statuses for orders still awaiting handover, i.e. the ones that
-// still need a label. SHIPPED/COMPLETED/CANCELLED are already out the door.
-const PRINTABLE_STATUSES = ['READY_TO_SHIP', 'PROCESSED']
+// Raw statuses for orders still awaiting handover, i.e. the ones that still
+// need a label. SHIPPED/COMPLETED/CANCELLED are already out the door.
+// Shopee: READY_TO_SHIP (listed, not yet printable) and PROCESSED.
+// Lazada: packed and ready_to_ship — a Lazada label exists from packed on.
+const SHOPEE_PRINTABLE_STATUSES = ['READY_TO_SHIP', 'PROCESSED']
+const LAZADA_PRINTABLE_STATUSES = ['packed', 'ready_to_ship']
+const PRINTABLE_STATUSES = [...SHOPEE_PRINTABLE_STATUSES, ...LAZADA_PRINTABLE_STATUSES]
+
+// Statuses the merged "print all" sweep (api/_lib/awbPrintAll.js) covers.
+const MERGEABLE_STATUSES = new Set(['PROCESSED', ...LAZADA_PRINTABLE_STATUSES])
+
+// Group key for a Lazada store's single group. Lazada mixes couriers in one
+// label document (confirmed live), so its orders are not split by courier.
+const ALL_COURIERS = '*'
 
 // The map key for orders with no courier_name. Deliberately the empty string
 // and NOT a display label: this value is a Map key, half of groupKey(), and a
@@ -62,14 +74,15 @@ function groupKey(storeId, courier) {
 
 /**
  * Shopee cannot put different logistics channels in one document, so a
- * printable batch is exactly one store + one courier.
+ * Shopee batch is exactly one store + one courier. Lazada can, so a Lazada
+ * store is one group (ALL_COURIERS) whatever its couriers.
  */
 function buildSections(orders, storesById) {
   const byStore = new Map()
 
   orders.forEach((order) => {
     const storeId = order.store_id
-    const courier = order.courier_name || NO_COURIER
+    const courier = order.platform === 'lazada' ? ALL_COURIERS : order.courier_name || NO_COURIER
 
     if (!byStore.has(storeId)) byStore.set(storeId, new Map())
     const byCourier = byStore.get(storeId)
@@ -93,7 +106,11 @@ function buildSections(orders, storesById) {
       groups: [...byCourier.entries()].map(([courier, groupOrders]) => ({
         key: groupKey(storeId, courier),
         storeId,
-        courier: courier || null,
+        platform: store?.platform ?? 'shopee',
+        // null for both "unknown" and Lazada's all-couriers group; the label
+        // for each is resolved at render (allCouriers vs unknownCourier).
+        courier: courier === ALL_COURIERS ? null : courier || null,
+        allCouriers: courier === ALL_COURIERS,
         isUnknownCourier: courier === NO_COURIER,
         orders: groupOrders,
         orderSns: groupOrders.map((o) => o.platform_order_id),
@@ -117,7 +134,9 @@ function GroupCard({ section, group, printing, printed, expanded, onToggle, onPr
         <div className="min-w-0 flex-1">
           <div className="flex items-center gap-2">
             <p className="truncate text-sm font-medium text-[#1F2937]">
-              {group.courier ?? t('bulkPrint.unknownCourier')}
+              {group.allCouriers
+                ? t('bulkPrint.allCouriers')
+                : group.courier ?? t('bulkPrint.unknownCourier')}
             </p>
             {group.isUnknownCourier && (
               <AlertTriangle className="h-3.5 w-3.5 shrink-0 text-amber-500" />
@@ -203,9 +222,9 @@ export default function BulkPrint() {
       excludeHiddenStores(supabase.from('orders').select('*'), hiddenIds)
         .in('order_status', PRINTABLE_STATUSES)
         // This app can only produce a label for these platforms — see
-        // PRINTABLE_PLATFORMS in lib/awb.js for why TikTok and Lazada are
-        // excluded. Filtering here (rather than after the fetch) keeps a
-        // large TikTok/Lazada backlog from eating into the 1000-row page cap.
+        // PRINTABLE_PLATFORMS in lib/awb.js. Filtering here (rather than
+        // after the fetch) keeps a large TikTok backlog from eating into the
+        // 1000-row page cap.
         .in('platform', PRINTABLE_PLATFORMS)
         .not('platform_order_id', 'is', null)
         // Tolerates legacy rows where the column is null rather than false.
@@ -227,7 +246,11 @@ export default function BulkPrint() {
       storesById[store.id] = store
     })
 
-    setSections(buildSections(ordersRes.data ?? [], storesById))
+    // A Lazada order with an open buyer cancellation sits in Orders' Cancel
+    // Requests tab, not Packed — no label for a parcel being cancelled. The
+    // server refuses it too (fetchLazadaLabels), this just keeps it off-screen.
+    const printable = (ordersRes.data ?? []).filter((o) => !o.lazada_cancel_state)
+    setSections(buildSections(printable, storesById))
     setLoading(false)
     // `t` is a dependency because the load-failure toast above reads it. It
     // only changes identity when the locale does, so the extra refetch is one
@@ -270,7 +293,9 @@ export default function BulkPrint() {
     toast.success(
       t('bulkPrint.printedToast', {
         count: printedCount,
-        courier: group.courier ?? t('bulkPrint.unknownCourier'),
+        courier: group.allCouriers
+          ? t('bulkPrint.allCouriers')
+          : group.courier ?? t('bulkPrint.unknownCourier'),
       })
     )
   }
@@ -285,7 +310,7 @@ export default function BulkPrint() {
   }
 
   /**
-   * One merged PDF for the whole Shopee backlog, across every store and
+   * One merged PDF for the whole Shopee + Lazada backlog, across every store and
    * courier. Distinct from the per-group buttons below: those ask Shopee for
    * one document per logistics channel, which is what Shopee itself supports.
    * This one stitches the labels together server-side instead, so the operator
@@ -388,7 +413,7 @@ export default function BulkPrint() {
         return
       }
 
-      const res = await fetch(apiUrl('/api/shopee/print-awb'), {
+      const res = await fetch(apiUrl(printAwbPath(group.platform)), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
@@ -401,7 +426,7 @@ export default function BulkPrint() {
       // slugify()'s fallbacks ('store', 'courier') now do the work the
       // 'Unknown store'/'Unknown courier' labels used to, which keeps the
       // filename byte-identical in both locales.
-      const filename = `AWB-${slugify(section.storeName, 'store')}-${slugify(group.courier, 'courier')}-${group.orders.length}orders.pdf`
+      const filename = `AWB-${slugify(section.storeName, 'store')}-${slugify(group.allCouriers ? 'all-couriers' : group.courier, 'courier')}-${group.orders.length}orders.pdf`
 
       let printedCount = group.orders.length
       let deliveredOrderSns = group.orderSns
@@ -505,14 +530,14 @@ export default function BulkPrint() {
 
   // What the merged print would actually cover. Narrower than pendingOrders:
   // PRINTABLE_PLATFORMS only (fetchData's query already restricts to these,
-  // so this filter is mostly a no-op safety net), and only PROCESSED — a
-  // READY_TO_SHIP order cannot have a shipping document created yet, so it is
-  // not printable in any form.
+  // so this filter is mostly a no-op safety net), and only MERGEABLE_STATUSES
+  // — a Shopee READY_TO_SHIP order cannot have a shipping document created
+  // yet, so it is not printable in any form.
   const mergeableOrders = sections
     .filter((s) => PRINTABLE_PLATFORMS.includes(s.platform))
     .flatMap((s) => s.groups)
     .flatMap((g) => g.orders)
-    .filter((o) => o.order_status === 'PROCESSED')
+    .filter((o) => MERGEABLE_STATUSES.has(o.order_status))
   const mergeableCount = mergeableOrders.length
 
   return (

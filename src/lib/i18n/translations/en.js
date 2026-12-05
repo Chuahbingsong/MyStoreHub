@@ -530,12 +530,13 @@ export default {
     // One sentence with both counts, rather than fragments concatenated in
     // JSX: en and zh-CN order these differently.
     summary: '{{orders}} order(s) across {{groups}} group(s)',
-    perChannelNote: 'Shopee prints one file per logistics channel, so each group is printed separately.',
+    perChannelNote: 'Shopee prints one file per logistics channel, so each group is printed separately. Lazada puts every courier of a shop in one file.',
+    allCouriers: 'All couriers',
     preparingMerged: 'Preparing one file...',
     printMerged: 'Print all unprinted as one file',
     printMergedCount: 'Print all unprinted as one file ({{count}})',
-    mergeUnavailable: 'Nothing here can be merged yet — orders must be processed by Shopee before a label exists.',
-    mergeAvailable: 'Every Shopee label above, merged into a single PDF, sorted by courier so the printed stack is already grouped.',
+    mergeUnavailable: 'Nothing here can be merged yet — a label exists once Shopee has processed the order or it is packed on Lazada.',
+    mergeAvailable: 'Every Shopee and Lazada label above, merged into a single PDF, sorted by courier so the printed stack is already grouped.',
     loadError: 'Failed to load orders.',
     loginRequired: 'You must be logged in to print.',
     printError: 'Failed to print labels.',
@@ -821,9 +822,12 @@ export default {
       track: 'Track',
       approve: 'Approve',
       reject: 'Reject',
+      readyToShip: 'Ready to Ship',
     },
     flags: {
       waitingForPayment: 'Waiting for payment',
+      autoCancelsAt: 'Auto-cancels {{date}}',
+      cancelAcceptedPending: 'Approved — Lazada finishing cancellation',
       printed: 'Printed',
       printedAt: 'Printed {{date}}',
       autoPackFailed: 'Auto-pack failed — needs manual Pack',
@@ -887,6 +891,11 @@ export default {
       realOrdersOnly: 'Pack works with real connected orders only.',
       error: 'Failed to arrange shipment.',
       success: 'Shipment arranged — Shopee notified',
+      successLazada: 'Packed on Lazada — tracking {{tracking}}',
+    },
+    rts: {
+      error: 'Failed to mark Ready to Ship.',
+      success: 'Marked Ready to Ship on Lazada',
     },
     ship: {
       realOrdersOnly: 'Ship works with real connected orders only.',

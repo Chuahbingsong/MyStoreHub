@@ -12,6 +12,14 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/lazadaSync.js';
+import {
+  LazadaStepError,
+  packLazadaOrder,
+  fetchLazadaLabels,
+  readyToShipLazadaOrder,
+  decideLazadaBuyerCancel,
+} from './_lib/lazadaFulfil.js';
+import { mergePdfBuffers } from './_lib/awbMerge.js';
 
 // Combines what would otherwise be api/lazada/auth.js and
 // api/lazada/callback.js into one Vercel function (dispatched on ?action=),
@@ -20,6 +28,7 @@ import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from
 // ?action=sync exposes lazadaSync.js's order sync the same way api/tiktok.js
 // does — the sync logic itself lives in _lib, this function only dispatches.
 // ?action=status reports token health for the reconnect banner.
+// ?action=pack is order fulfilment; the logic lives in _lib/lazadaFulfil.js.
 export const config = { maxDuration: 60 };
 
 export default withCors(handler);
@@ -31,10 +40,219 @@ function handler(req, res) {
   if (action === 'callback') return handleCallback(req, res);
   if (action === 'sync') return handleSync(req, res);
   if (action === 'status') return handleStatus(req, res);
+  if (action === 'pack') return handlePack(req, res);
+  if (action === 'print-awb') return handlePrintAwb(req, res);
+  if (action === 'rts') return handleReadyToShip(req, res);
+  if (action === 'buyer-cancel') return handleBuyerCancel(req, res);
 
-  return res
-    .status(400)
-    .json({ error: 'Unknown or missing action. Use ?action=auth, ?action=callback, ?action=sync or ?action=status' });
+  return res.status(400).json({
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status, pack, print-awb, rts or buyer-cancel',
+  });
+}
+
+/* ------------------------------ Fulfilment ------------------------------ */
+
+/**
+ * Shared front half of every fulfilment action: POST only, a verified
+ * Supabase session, and a store_id that is a Lazada store owned by that user.
+ * Writes the error response itself and returns null on any failure.
+ */
+async function authorizeLazadaStore(req, res, label) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    res.status(405).json({ success: false, error: 'Method not allowed' });
+    return null;
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) {
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error(`[lazada/${label}] auth verification failed`, authError);
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const { store_id } = req.body ?? {};
+  if (!store_id) {
+    res.status(400).json({ success: false, error: 'store_id is required' });
+    return null;
+  }
+
+  const { data: store, error: storeError } = await supabaseAdmin
+    .from('stores')
+    .select('*')
+    .eq('id', store_id)
+    .eq('platform', 'lazada')
+    .maybeSingle();
+
+  if (storeError) {
+    console.error(`[lazada/${label}] failed to load store`, storeError);
+    res.status(500).json({ success: false, error: 'Failed to load store from Supabase' });
+    return null;
+  }
+  if (!store) {
+    res.status(404).json({ success: false, error: 'No matching Lazada store found' });
+    return null;
+  }
+  if (store.user_id !== user.id) {
+    res.status(403).json({ success: false, error: 'Forbidden' });
+    return null;
+  }
+
+  return { user, store };
+}
+
+// Same failure body shape as api/shopee/order-action.js, so the Orders page's
+// error handling reads both platforms alike. lazada_response carries Lazada's
+// full payload for the console.
+function sendFulfilError(res, err, extra = {}) {
+  const step = err instanceof LazadaStepError ? err.step : 'unknown';
+  if (!(err instanceof LazadaStepError)) console.error(err);
+  return res.status(502).json({
+    success: false,
+    step,
+    error: err.message,
+    lazada_response: err instanceof LazadaStepError ? err.lazadaResponse : null,
+    ...extra,
+  });
+}
+
+// One request's ceiling: 100 orders is five label calls of 20 packages plus
+// two item reads, comfortably inside the 60s function limit.
+const MAX_PRINT_ORDERS = 100;
+
+/**
+ * Labels for one Lazada store's orders, in the SAME two response shapes as
+ * api/shopee/print-awb.js, so the client's delivery code (deliverPdf,
+ * downloadAwbResponse, confirm-awb-printed) handles both platforms alike:
+ *   - one clean order -> inline application/pdf
+ *   - anything else   -> JSON { success, printed_order_sn_list, pdf_base64, failed, skipped_orders }
+ * Nothing is marked printed here — see api/shopee/confirm-awb-printed.js.
+ */
+async function handlePrintAwb(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'print-awb');
+  if (!auth) return;
+
+  const { order_sn_list } = req.body ?? {};
+  if (!Array.isArray(order_sn_list) || order_sn_list.length === 0) {
+    return res.status(400).json({ success: false, error: 'order_sn_list must be a non-empty array' });
+  }
+  if (order_sn_list.length > MAX_PRINT_ORDERS) {
+    return res
+      .status(400)
+      .json({ success: false, error: `At most ${MAX_PRINT_ORDERS} orders per print — select fewer and print again` });
+  }
+
+  try {
+    const { pdfs, printedOrderSns, failed, skipped } = await fetchLazadaLabels(auth.store, order_sn_list, {
+      deadline: Date.now() + 45_000,
+    });
+
+    const merged = pdfs.length > 0 ? await mergePdfBuffers(pdfs) : null;
+    if (!merged || printedOrderSns.length === 0) {
+      return res.status(422).json({
+        success: false,
+        step: 'get_label',
+        error: 'No Lazada label could be produced for these orders.',
+        failed,
+        skipped_orders: skipped,
+      });
+    }
+
+    if (order_sn_list.length === 1 && failed.length === 0 && skipped.length === 0) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="awb-${printedOrderSns[0]}.pdf"`);
+      return res.status(200).send(merged);
+    }
+
+    return res.status(200).json({
+      success: true,
+      printed_order_sn_list: printedOrderSns,
+      pdf_base64: merged.toString('base64'),
+      failed,
+      skipped_orders: skipped,
+    });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'print-awb' });
+  }
+}
+
+// Seller-facing wording for the order's state after a decision. Raw Lazada
+// statuses are lower-case words already; this only names the cancel states.
+function describeAfterDecision(result) {
+  if (result.cancelState === 'accepted_pending') return 'Lazada is finishing the cancellation';
+  return `the order is now ${result.orderStatus ?? 'updated'}`;
+}
+
+async function handleBuyerCancel(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'buyer-cancel');
+  if (!auth) return;
+
+  const { order_sn, decision } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+  if (decision !== 'accept' && decision !== 'reject') {
+    return res.status(400).json({ success: false, error: 'decision must be accept or reject' });
+  }
+
+  try {
+    const result = await decideLazadaBuyerCancel(auth.store, order_sn, decision);
+    const state = describeAfterDecision(result);
+    const message = result.alreadyResolved
+      ? `This cancellation was already resolved — ${state}.`
+      : decision === 'accept'
+        ? `Cancellation approved — ${state}.`
+        : `Cancellation rejected — ${state}.`;
+    return res.status(200).json({
+      success: true,
+      action: decision,
+      order_sn,
+      order_status: result.orderStatus,
+      cancel_state: result.cancelState,
+      already_resolved: result.alreadyResolved,
+      message,
+    });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: decision, order_sn });
+  }
+}
+
+async function handleReadyToShip(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'rts');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const result = await readyToShipLazadaOrder(auth.store, order_sn);
+    return res.status(200).json({ success: true, action: 'rts', order_sn, ...result });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'rts', order_sn });
+  }
+}
+
+async function handlePack(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'pack');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const result = await packLazadaOrder(auth.store, order_sn);
+    return res.status(200).json({ success: true, action: 'pack', order_sn, ...result });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'pack', order_sn });
+  }
 }
 
 // Token health for the signed-in user's Lazada shops. lazada_shops has RLS on

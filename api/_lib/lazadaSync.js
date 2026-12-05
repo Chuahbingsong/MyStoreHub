@@ -37,7 +37,7 @@ export const SYNC_TIME_BUDGET_MS = 45_000;
 // CONFIRMED: Lazada's business APIs live on per-country gateways. The generic
 // api.lazada.com/rest host that LAZADA_API_HOST in _lib/lazada.js points at is
 // NOT used here — the country gateway is resolved from lazada_shops.country.
-const COUNTRY_GATEWAYS = {
+export const COUNTRY_GATEWAYS = {
   MY: 'https://api.lazada.com.my/rest',
   SG: 'https://api.lazada.sg/rest',
   TH: 'https://api.lazada.co.th/rest',
@@ -104,6 +104,10 @@ const COUNTRY_CURRENCIES = {
 const STATUS_PROGRESS_RANK = {
   unpaid: 0,
   pending: 1,
+  // A package recreated via /order/package/repack. Lazada's Order Status Flow
+  // doc lists it beside `pending` as the only statuses /order/fulfill/pack
+  // accepts, so it ranks with pending and maps to To Pack.
+  repacked: 1,
   packed: 2,
   ready_to_ship: 3,
   shipped: 4,
@@ -197,7 +201,7 @@ const TERMINAL_ORDER_STATUSES = new Set(['canceled', 'returned']);
  * vocabulary change loud (the UI has no label for it either, so the order lands
  * in the "Other" tab and warns) rather than silently mis-bucketing the order.
  */
-function collapseStatuses(rawStatuses, orderId) {
+export function collapseStatuses(rawStatuses, orderId) {
   const statuses = (Array.isArray(rawStatuses) ? rawStatuses : [rawStatuses])
     .filter((s) => typeof s === 'string' && s.trim() !== '')
     .map((s) => s.trim());
@@ -396,7 +400,7 @@ async function lazadaGet(host, path, accessToken, params, label) {
  * callback and is one-to-one with the stores mirror row. The seller_id fallback
  * only exists for legacy rows connected before store_id was populated.
  */
-async function loadShopCredentials(store) {
+export async function loadShopCredentials(store) {
   const { data: byStore, error: byStoreError } = await supabaseAdmin
     .from('lazada_shops')
     .select('seller_id, country, store_id')
@@ -598,11 +602,67 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     // single-value limitation Shopee's package_number already has.
     courier_name: firstItem.shipment_provider ?? null,
     tracking_number: firstItem.tracking_code ?? null,
+    // Lazada's package id (e.g. "FP0946..."), set once the order is packed —
+    // the handle /order/package/document/get and /order/package/rts take.
+    // Stored in Shopee's package_number column so Scan's existing
+    // package_number lookup finds Lazada parcels too. Same single-value
+    // limitation as tracking_number above for a multi-package order.
+    package_number: firstItem.package_id || null,
+    ...lazadaCancelFields(lazadaOrder, items),
     // CONFIRMED: created_at arrives as "2026-08-08 14:16:45 +0800", which
     // new Date() parses correctly.
     order_created_at: lazadaOrder.created_at ? new Date(lazadaOrder.created_at).toISOString() : null,
     synced_at: new Date().toISOString(),
   };
+}
+
+// Lazada's cancel_trigger_time is documented only as a Number. Milliseconds
+// vs seconds is told apart by magnitude (any ms epoch today is > 1e12).
+function epochToIso(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n > 1e12 ? n : n * 1000).toISOString();
+}
+
+/**
+ * The buyer-cancellation columns (supabase/lazada_buyer_cancel_migration.sql).
+ *
+ * Lazada leaves the item status alone while a buyer's request is open, so the
+ * request lives in flags instead: need_cancel_confirm (seller must decide)
+ * and is_cancel_pending (seller agreed, Lazada finishing). Both appear per
+ * item and per order; either level counts. orders/get documents
+ * is_cancel_pending as a String, hence the === 'true' check too.
+ *
+ * Always returns the same four keys for every order. That's required, not
+ * tidy: a batched supabase-js upsert takes the union of keys across rows and
+ * NULLs any a row lacks, so a conditional key would wipe it on its
+ * neighbours. buyer_cancel_reason is the open request's reason, else the
+ * reason on a buyer-initiated cancellation (cancel_return_initiator
+ * 'buyer-cancel', e.g. "Delivery time is too long", seen live), else null.
+ */
+export function lazadaCancelFields(lazadaOrder, items) {
+  const isTrue = (v) => v === true || v === 'true';
+  const awaitingItem = items.find((i) => isTrue(i.need_cancel_confirm));
+  const awaiting = Boolean(awaitingItem) || isTrue(lazadaOrder.need_cancel_confirm);
+  const accepted = items.some((i) => isTrue(i.is_cancel_pending)) || isTrue(lazadaOrder.is_cancel_pending);
+
+  const flagged = awaitingItem ?? items.find((i) => i.reverse_order_id) ?? {};
+  const buyerCancelItem = items.find((i) => i.cancel_return_initiator === 'buyer-cancel' && i.reason);
+  const fields = {
+    lazada_cancel_state: awaiting ? 'awaiting_seller' : accepted ? 'accepted_pending' : null,
+    lazada_cancel_deadline: awaiting || accepted ? epochToIso(flagged.cancel_trigger_time) : null,
+    lazada_reverse_order_id:
+      (awaiting || accepted) && flagged.reverse_order_id ? String(flagged.reverse_order_id) : null,
+    buyer_cancel_reason: awaitingItem?.reason || buyerCancelItem?.reason || null,
+  };
+
+  if (awaiting) {
+    console.log(
+      `[lazada-sync] order ${lazadaOrder.order_id} has a buyer cancellation awaiting the seller — reverse_order_id=${flagged.reverse_order_id ?? 'none'}, raw cancel_trigger_time=${JSON.stringify(flagged.cancel_trigger_time)} -> ${fields.lazada_cancel_deadline}`
+    );
+  }
+
+  return fields;
 }
 
 /**

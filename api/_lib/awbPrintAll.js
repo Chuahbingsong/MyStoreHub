@@ -10,11 +10,19 @@ import {
   resolveTrackingNumbers,
   waitForDocumentReady,
 } from './shopeeAwb.js';
+import { fetchLazadaLabels } from './lazadaFulfil.js';
+
+// Raw Lazada statuses that have a package (and so a label) but are still
+// with the seller. Shipped orders are out the door, like Shopee's SHIPPED.
+export const LAZADA_UNPRINTED_STATUSES = ['packed', 'ready_to_ship'];
 
 // --- Print All Unprinted -----------------------------------------------------
 //
-// One merged PDF covering every PROCESSED, not-yet-printed Shopee order across
-// all of a user's stores.
+// One merged PDF covering every not-yet-printed order across all of a user's
+// stores: Shopee PROCESSED orders, and Lazada packed / ready_to_ship ones.
+// Lazada labels are always generated live (no Storage cache for them yet) and
+// grouped per store only — Lazada, unlike Shopee, mixes couriers in one
+// document.
 //
 // Unlike the per-store print paths, this one DOES mix cached and freshly
 // generated labels in a single document. That is the point of the feature: the
@@ -85,7 +93,7 @@ export async function printAllUnprinted(user) {
     .from('stores')
     .select('*')
     .eq('user_id', user.id)
-    .eq('platform', 'shopee')
+    .in('platform', ['shopee', 'lazada'])
     // Hidden stores (stores.orders_hidden) are left out of the sweep, the
     // same as BulkPrint's on-screen list — the button must never print a
     // label the operator can't see. Their orders still sync and stay
@@ -108,7 +116,7 @@ export async function printAllUnprinted(user) {
         failed: [],
         skipped_orders: [],
         remaining_unprinted: 0,
-        message: 'No connected Shopee stores.',
+        message: 'No connected Shopee or Lazada stores.',
       },
     };
   }
@@ -118,11 +126,12 @@ export async function printAllUnprinted(user) {
 
   // Ownership is enforced by scoping to this user's store ids — an order can
   // only enter the sweep through a store the caller owns.
-  const { data: allOrders, error: ordersError } = await supabaseAdmin
+  const ORDER_COLUMNS =
+    'id, store_id, platform, platform_order_id, tracking_number, order_status, courier_name, shipping_address, order_created_at, awb_cached_path, awb_cache_fingerprint';
+
+  const { data: shopeeOrders, error: ordersError } = await supabaseAdmin
     .from('orders')
-    .select(
-      'id, store_id, platform_order_id, tracking_number, order_status, courier_name, shipping_address, order_created_at, awb_cached_path, awb_cache_fingerprint'
-    )
+    .select(ORDER_COLUMNS)
     .in('store_id', storeIds)
     .eq('platform', 'shopee')
     .eq('order_status', 'PROCESSED')
@@ -134,7 +143,23 @@ export async function printAllUnprinted(user) {
     return { httpStatus: 500, body: { success: false, error: 'Failed to load orders' } };
   }
 
-  const sortedAll = sortForMerge(allOrders ?? []);
+  const { data: lazadaOrders, error: lazadaOrdersError } = await supabaseAdmin
+    .from('orders')
+    .select(ORDER_COLUMNS)
+    .in('store_id', storeIds)
+    .eq('platform', 'lazada')
+    .in('order_status', LAZADA_UNPRINTED_STATUSES)
+    // Open buyer cancellation -> Cancel Requests, not printable.
+    .is('lazada_cancel_state', null)
+    .or('awb_printed.is.null,awb_printed.eq.false')
+    .not('platform_order_id', 'is', null);
+
+  if (lazadaOrdersError) {
+    console.error('[print-awb] print-all: failed to load Lazada orders', lazadaOrdersError);
+    return { httpStatus: 500, body: { success: false, error: 'Failed to load orders' } };
+  }
+
+  const sortedAll = sortForMerge([...(shopeeOrders ?? []), ...(lazadaOrders ?? [])]);
   const batch = sortedAll.slice(0, MAX_PRINT_ALL_ORDERS);
   const remaining = sortedAll.length - batch.length;
 
@@ -157,13 +182,15 @@ export async function printAllUnprinted(user) {
 
   const cachedOrders = [];
   const liveOrders = [];
+  const lazadaBatch = [];
   for (const order of batch) {
-    if (cacheEligibility(order).ok) cachedOrders.push(order);
+    if (order.platform === 'lazada') lazadaBatch.push(order);
+    else if (cacheEligibility(order).ok) cachedOrders.push(order);
     else liveOrders.push(order);
   }
 
   console.log(
-    `[print-awb] print-all: ${batch.length} order(s) — ${cachedOrders.length} cached, ${liveOrders.length} live, ${remaining} left over`
+    `[print-awb] print-all: ${batch.length} order(s) — ${cachedOrders.length} cached, ${liveOrders.length} live, ${lazadaBatch.length} Lazada, ${remaining} left over`
   );
 
   const cachedBuffers = await fetchCachedPdfs(cachedOrders);
@@ -211,6 +238,39 @@ export async function printAllUnprinted(user) {
     }
   }
 
+  // Lazada: one live label run per store (couriers can share a document).
+  // fetchLazadaLabels verifies every PDF and reports per-order failures; an
+  // order is printed only if all of its packages are in the document.
+  const lazadaPdfByStore = new Map();
+  const printedLazadaSns = new Set();
+  const lazadaByStore = new Map();
+  for (const order of lazadaBatch) {
+    if (!lazadaByStore.has(order.store_id)) lazadaByStore.set(order.store_id, []);
+    lazadaByStore.get(order.store_id).push(order);
+  }
+
+  for (const [storeId, group] of lazadaByStore) {
+    const sns = group.map((o) => o.platform_order_id);
+    if (Date.now() >= liveDeadline) {
+      for (const sn of sns) skippedOrders.push({ order_sn: sn, reason: 'Ran out of time this run — print again to continue' });
+      continue;
+    }
+    try {
+      const { pdfs, printedOrderSns, failed, skipped } = await fetchLazadaLabels(storesById[storeId], sns, {
+        deadline: liveDeadline,
+      });
+      const pdf = pdfs.length > 0 ? await mergePdfBuffers(pdfs) : null;
+      if (pdf) {
+        lazadaPdfByStore.set(storeId, pdf);
+        printedOrderSns.forEach((sn) => printedLazadaSns.add(sn));
+      }
+      skippedOrders.push(...failed, ...skipped);
+    } catch (err) {
+      console.error(`[print-awb] print-all: Lazada store ${storeId} failed:`, err.message);
+      for (const sn of sns) skippedOrders.push({ order_sn: sn, reason: err.message });
+    }
+  }
+
   // Assemble in merge order. Cached labels slot in individually; a live
   // group's combined PDF is emitted at the position of its first order, which
   // keeps couriers contiguous even though its internal page order is Shopee's.
@@ -220,6 +280,20 @@ export async function printAllUnprinted(user) {
 
   for (const order of batch) {
     const sn = order.platform_order_id;
+
+    if (order.platform === 'lazada') {
+      const lzKey = `lazada::${order.store_id}`;
+      if (lazadaPdfByStore.has(order.store_id) && printedLazadaSns.has(sn)) {
+        if (!emittedGroups.has(lzKey)) {
+          pieces.push(lazadaPdfByStore.get(order.store_id));
+          emittedGroups.add(lzKey);
+        }
+        printedOrderSns.push(sn);
+      } else if (!skippedOrders.some((s) => s.order_sn === sn)) {
+        skippedOrders.push({ order_sn: sn, reason: 'No Lazada label could be produced for this order' });
+      }
+      continue;
+    }
 
     const cached = cachedBuffers.get(sn);
     if (cached) {
@@ -269,10 +343,11 @@ export async function printAllUnprinted(user) {
     };
   }
 
+  const liveCount = livePdfByGroupKey.size + lazadaPdfByStore.size;
   const source =
-    cachedBuffers.size > 0 && livePdfByGroupKey.size > 0
+    cachedBuffers.size > 0 && liveCount > 0
       ? 'mixed'
-      : livePdfByGroupKey.size > 0
+      : liveCount > 0
         ? 'live'
         : 'cache';
 

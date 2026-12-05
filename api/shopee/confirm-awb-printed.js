@@ -1,5 +1,6 @@
 import { supabaseAdmin } from '../_lib/supabaseAdmin.js';
 import { markOrdersPrinted } from '../_lib/awbPrinted.js';
+import { logSyncStart, logSyncComplete } from '../_lib/shopeeSync.js';
 import { withCors } from '../_lib/cors.js';
 
 /**
@@ -8,7 +9,15 @@ import { withCors } from '../_lib/cors.js';
  * seller's device. The client calls this endpoint only after the PDF has
  * actually been saved (native) or handed to the browser's downloader (web) —
  * see deliverPdf()/confirmAwbPrinted() in src/lib/awb.js.
+ *
+ * Shared by Shopee and Lazada: all it does is flip awb_printed on orders the
+ * caller owns, which is the same for both. Lazada has no function of its own
+ * for it because the project is at the serverless-function cap.
  */
+
+// Platforms whose labels this app prints (see PRINTABLE_PLATFORMS in
+// src/lib/awb.js).
+const PRINTABLE_PLATFORMS = ['shopee', 'lazada'];
 export default withCors(handler);
 
 async function handler(req, res) {
@@ -50,7 +59,7 @@ async function handler(req, res) {
     .from('stores')
     .select('id, user_id')
     .eq('id', store_id)
-    .eq('platform', 'shopee')
+    .in('platform', PRINTABLE_PLATFORMS)
     .maybeSingle();
 
   if (storeLookupError) {
@@ -59,18 +68,32 @@ async function handler(req, res) {
   }
 
   if (!store) {
-    return res.status(404).json({ success: false, error: 'No matching Shopee store found' });
+    return res.status(404).json({ success: false, error: 'No matching Shopee or Lazada store found' });
   }
 
   if (store.user_id !== user.id) {
     return res.status(403).json({ success: false, error: 'Forbidden' });
   }
 
+  const logId = await logSyncStart(store.id, 'awb_marked_printed');
   const { markedCount, error } = await markOrdersPrinted(store.id, order_sn_list);
 
   if (error) {
+    await logSyncComplete(logId, 'error', `Mark printed failed for ${order_sn_list.join(',')}: ${error.message}`);
     return res.status(500).json({ success: false, error: 'Failed to record printed orders' });
   }
+
+  // markOrdersPrinted returns the rows the update actually touched; fewer than
+  // requested means some order numbers matched nothing in this store.
+  const shortfall = order_sn_list.length - markedCount;
+  if (shortfall > 0) {
+    console.warn(`[confirm-awb-printed] asked to mark ${order_sn_list.length}, marked ${markedCount} for store ${store.id}`);
+  }
+  await logSyncComplete(
+    logId,
+    shortfall > 0 ? 'error' : 'success',
+    `Marked ${markedCount}/${order_sn_list.length} printed: ${order_sn_list.join(',')}`.slice(0, 4000)
+  );
 
   return res.status(200).json({ success: true, marked_count: markedCount });
 }
