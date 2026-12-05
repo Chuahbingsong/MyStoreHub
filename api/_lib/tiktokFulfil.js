@@ -1,7 +1,7 @@
+import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
-import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken } from './tiktok.js';
+import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken, loadShopCredentials } from './tiktok.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
-import { loadShopCredentials } from './tiktokSync.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
 
 // TikTok Shop fulfilment writes (ship package = "Pack", buyer-cancel
@@ -202,17 +202,34 @@ export async function fetchOrdersLive(ctx, orderIds, step) {
   return byId;
 }
 
+// Search Cancellations statuses that count as an OPEN buyer cancellation:
+// waiting for the seller, or approved and still being processed by TikTok.
+// (CANCELLATION_REQUEST_CANCEL = request withdrawn/rejected, _COMPLETE = done;
+// both observed live.)
+const OPEN_CANCEL_STATE = {
+  CANCELLATION_REQUEST_PENDING: 'awaiting_seller',
+  CANCELLATION_REQUEST_SUCCESS: 'accepted_pending',
+};
+
+/** 'awaiting_seller' | 'accepted_pending' | null for one cancellation record. */
+export function cancelStateOf(cancellation) {
+  return OPEN_CANCEL_STATE[cancellation?.cancel_status] ?? null;
+}
+
 /**
- * Buyer cancellation requests waiting for the seller, keyed by String(order
- * id). TikTok leaves the order status unchanged while one is open (like
- * Lazada), and order detail omits is_buyer_request_cancel on live orders, so
- * Search Cancellations is the reliable source. A code-0 answer with
- * `cancellations` omitted means there are none (observed live).
+ * Open buyer cancellations, keyed by String(order id). TikTok leaves the
+ * order status unchanged while one is open (like Lazada), and order detail
+ * omits is_buyer_request_cancel on live orders, so Search Cancellations is
+ * the reliable source. A code-0 answer with `cancellations` omitted means
+ * there are none (observed live).
  *
- * orderIds: restrict to these orders, or null for every pending request in
- * the shop (what the sync uses).
+ * Buyer-initiated only (role BUYER): a system or seller cancel in progress
+ * (unpaid timeout, failed delivery) needs no decision and isn't a request.
+ *
+ * orderIds: restrict to these orders, or null for every open request in the
+ * shop (what the post-sync reconcile uses).
  */
-export async function fetchPendingCancellations(ctx, orderIds, step) {
+export async function fetchOpenCancellations(ctx, orderIds, step) {
   const byOrder = new Map();
   const groups = orderIds ? chunk(orderIds.map(String), ORDER_DETAIL_MAX_IDS) : [null];
   for (const ids of groups) {
@@ -222,11 +239,11 @@ export async function fetchPendingCancellations(ctx, orderIds, step) {
       if (pageToken) query.page_token = pageToken;
       const body = await tiktokCall(ctx, 'POST', '/return_refund/202309/cancellations/search', {
         query,
-        body: { ...(ids ? { order_ids: ids } : {}), cancel_status: ['CANCELLATION_REQUEST_PENDING'] },
+        body: { ...(ids ? { order_ids: ids } : {}), cancel_status: Object.keys(OPEN_CANCEL_STATE) },
         step,
       });
       for (const c of body.data?.cancellations ?? []) {
-        if (c.cancel_status === 'CANCELLATION_REQUEST_PENDING') byOrder.set(String(c.order_id), c);
+        if (cancelStateOf(c) && c.role === 'BUYER') byOrder.set(String(c.order_id), c);
       }
       pageToken = body.data?.next_page_token ?? '';
     } while (pageToken);
@@ -234,9 +251,9 @@ export async function fetchPendingCancellations(ctx, orderIds, step) {
   return byOrder;
 }
 
-/** The pending buyer cancellation on one order, or null. */
-export async function fetchPendingCancellation(ctx, orderId, step) {
-  return (await fetchPendingCancellations(ctx, [orderId], step)).get(String(orderId)) ?? null;
+/** The open buyer cancellation on one order, or null. */
+export async function fetchOpenCancellation(ctx, orderId, step) {
+  return (await fetchOpenCancellations(ctx, [orderId], step)).get(String(orderId)) ?? null;
 }
 
 /* ------------------------------ DB writes ------------------------------ */
@@ -332,8 +349,8 @@ export async function packTikTokOrder(store, orderId, { sleep = defaultSleep } =
     if (before.is_buyer_request_cancel === true) {
       throw new TikTokStepError('pre_pack_read', 'The buyer has asked to cancel this order — answer the request before packing.');
     }
-    const pendingCancel = await fetchPendingCancellation(ctx, orderId, 'pre_pack_cancel_check');
-    if (pendingCancel) {
+    const openCancel = await fetchOpenCancellation(ctx, orderId, 'pre_pack_cancel_check');
+    if (openCancel) {
       throw new TikTokStepError('pre_pack_cancel_check', 'The buyer has asked to cancel this order — answer the request before packing.');
     }
 
@@ -548,7 +565,7 @@ export async function fetchTikTokLabels(store, orderSns, { deadline = Infinity, 
 
     // 1. Live order read + pending buyer cancellations.
     const orders = await fetchOrdersLive(ctx, sns, 'label_read_orders');
-    const pendingCancels = await fetchPendingCancellations(ctx, sns, 'label_cancel_check');
+    const openCancels = await fetchOpenCancellations(ctx, sns, 'label_cancel_check');
 
     const skipped = [];
     const packagesByOrder = new Map();
@@ -558,7 +575,7 @@ export async function fetchTikTokLabels(store, orderSns, { deadline = Infinity, 
         skipped.push({ order_sn: sn, reason: 'TikTok returned no order for this id' });
         continue;
       }
-      if (pendingCancels.has(sn) || order.is_buyer_request_cancel === true) {
+      if (openCancels.has(sn) || order.is_buyer_request_cancel === true) {
         skipped.push({ order_sn: sn, reason: 'Buyer cancellation is open on this order — not printing a label' });
         continue;
       }
@@ -622,6 +639,269 @@ export async function fetchTikTokLabels(store, orderSns, { deadline = Infinity, 
   } catch (err) {
     console.error(`[tiktok-fulfil] labels for store ${store.id} failed:`, err.message);
     await logSyncComplete(logId, 'error', `Labels failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
+
+/* ------------------------- Buyer cancellations ------------------------- */
+
+// Cleared cancellation columns (supabase/tiktok_buyer_cancel_migration.sql).
+const NO_CANCEL = { tiktok_cancel_state: null, tiktok_cancel_deadline: null, tiktok_cancel_id: null };
+
+// The seller's deadline on an open request: TikTok decides for the seller
+// after it (live: requests left unanswered close as "seller_no_response").
+function cancelDeadlineOf(cancellation) {
+  const actions = cancellation?.seller_next_action_response ?? [];
+  const next = actions.find((a) => a.action === 'SELLER_RESPOND_BUYER_CANCEL') ?? actions[0];
+  return next?.deadline ? new Date(next.deadline * 1000).toISOString() : null;
+}
+
+/** orders-row columns for one open cancellation (never nulls the reason). */
+export function cancelFieldsOf(cancellation) {
+  const reason = cancellation.cancel_reason_text || cancellation.cancel_reason;
+  return {
+    tiktok_cancel_state: cancelStateOf(cancellation),
+    tiktok_cancel_deadline: cancelDeadlineOf(cancellation),
+    tiktok_cancel_id: cancellation.cancel_id ? String(cancellation.cancel_id) : null,
+    ...(reason ? { buyer_cancel_reason: reason } : {}),
+  };
+}
+
+/**
+ * Brings orders.tiktok_cancel_* in line with TikTok's open buyer
+ * cancellations for one store. Run after every order sync (tiktokSync.js),
+ * because a cancellation request doesn't change the order's own status and
+ * so can't ride on the order upsert.
+ *
+ * Sets the columns on every order with an open request and clears them on
+ * every flagged order whose request is no longer open. Writes its own
+ * sync_logs row (tiktok_cancel_sync); throws on any failure.
+ */
+export async function reconcileTikTokCancellations(store, { deadline = Infinity } = {}) {
+  const logId = await logSyncStart(store.id, 'tiktok_cancel_sync');
+  try {
+    const ctx = await getTikTokContext(store, { deadline });
+    const open = await fetchOpenCancellations(ctx, null, 'cancel_sync_search');
+
+    const { data: flagged, error: flaggedError } = await supabaseAdmin
+      .from('orders')
+      .select('platform_order_id')
+      .eq('store_id', store.id)
+      .not('tiktok_cancel_state', 'is', null);
+    if (flaggedError) throw new TikTokStepError('cancel_sync_read', `Failed to read flagged orders: ${flaggedError.message}`);
+
+    let set = 0;
+    const notInDb = [];
+    for (const [orderId, cancellation] of open) {
+      const { data, error } = await supabaseAdmin
+        .from('orders')
+        .update(cancelFieldsOf(cancellation))
+        .eq('store_id', store.id)
+        .eq('platform_order_id', orderId)
+        .select('id');
+      if (error) throw new TikTokStepError('cancel_sync_write', `Failed to flag order ${orderId}: ${error.message}`);
+      if (!data || data.length === 0) notInDb.push(orderId);
+      else set += 1;
+    }
+
+    const stale = (flagged ?? []).map((r) => r.platform_order_id).filter((id) => !open.has(String(id)));
+    if (stale.length > 0) {
+      const { data, error } = await supabaseAdmin
+        .from('orders')
+        .update(NO_CANCEL)
+        .eq('store_id', store.id)
+        .in('platform_order_id', stale)
+        .select('id');
+      if (error) throw new TikTokStepError('cancel_sync_write', `Failed to clear ${stale.length} resolved cancellation(s): ${error.message}`);
+      if ((data?.length ?? 0) !== stale.length) {
+        throw new TikTokStepError('cancel_sync_write', `Expected to clear ${stale.length} order(s), cleared ${data?.length ?? 0}`);
+      }
+    }
+
+    // An open request on an order the DB doesn't hold yet is picked up on a
+    // later run, once the order sync has written it — reported, not dropped.
+    const summary = `Open buyer cancellations: ${open.size} (${set} flagged, ${stale.length} cleared${notInDb.length ? `, not in DB yet: ${notInDb.join(',')}` : ''})${rateLimitNote(ctx.rateLimit)}`;
+    await logSyncComplete(logId, 'success', summary);
+    console.log('[tiktok-fulfil]', summary);
+    return { open: open.size, set, cleared: stale.length, notInDb };
+  } catch (err) {
+    console.error(`[tiktok-fulfil] cancel reconcile for store ${store.id} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `Cancel reconcile failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
+
+const DECISION_NAMES = { accept: 'APPROVE_REQUEST_CANCEL', reject: 'REJECT_REQUEST_CANCEL' };
+
+/**
+ * TikTok's Get Decision Eligibility for one cancellation: whether approve /
+ * reject are currently allowed and, for reject, the reason keys TikTok
+ * accepts right now (SEA sellers must pick from this list since 2025-09-24;
+ * the list changes, so it is never hard-coded). Verified live 2026-12-05.
+ */
+async function fetchDecisionEligibility(ctx, cancelId, step) {
+  const body = await tiktokCall(ctx, 'GET', '/return_refund/202601/decision_eligibility', {
+    query: { return_or_cancel_id: String(cancelId), check_decisions: Object.values(DECISION_NAMES).join(',') },
+    step,
+  });
+  const decisions = body.data?.decisions;
+  if (!Array.isArray(decisions) || decisions.length === 0) {
+    throw new TikTokStepError(step, 'TikTok returned no decision eligibility for this cancellation', body);
+  }
+  const of = (name) => {
+    const d = decisions.find((x) => x.decision === name);
+    return d
+      ? {
+          eligible: d.eligible === true,
+          reason: d.eligible ? null : `${d.ineligible_reason ?? 'not allowed'} (${d.ineligible_code ?? '?'})`,
+          rejectReasons: (d.available_reject_reasons ?? []).map((r) => ({ name: r.name, text: r.text || r.name })),
+        }
+      : { eligible: false, reason: 'TikTok did not evaluate this decision', rejectReasons: [] };
+  };
+  return { approve: of(DECISION_NAMES.accept), reject: of(DECISION_NAMES.reject), body };
+}
+
+/**
+ * What the seller may do about one order's buyer cancellation request —
+ * read-only, for the Approve/Reject UI (the reject-reason picker in
+ * particular). Throws when there is no request waiting for the seller.
+ */
+export async function getTikTokCancelOptions(store, orderId) {
+  const ctx = await getTikTokContext(store, { deadline: Date.now() + 20_000 });
+  const open = await fetchOpenCancellation(ctx, orderId, 'cancel_options_search');
+  if (!open || cancelStateOf(open) !== 'awaiting_seller') {
+    throw new TikTokStepError(
+      'cancel_options_search',
+      open
+        ? 'This cancellation is already approved — TikTok is finishing it.'
+        : 'No cancellation request is waiting for you on this order — refresh the order.'
+    );
+  }
+  const { approve, reject } = await fetchDecisionEligibility(ctx, open.cancel_id, 'cancel_options_eligibility');
+  return {
+    cancelId: String(open.cancel_id),
+    buyerReason: open.cancel_reason_text || open.cancel_reason || null,
+    deadline: cancelDeadlineOf(open),
+    approve: { eligible: approve.eligible, reason: approve.reason },
+    reject: { eligible: reject.eligible, reason: reject.reason, reasons: reject.rejectReasons },
+  };
+}
+
+// Search Cancellations statuses that confirm each decision on read-back.
+// Approve: SUCCESS (approved, TikTok processing) or COMPLETE. Reject: the
+// request closes as CANCEL — the same status a withdrawn request shows live.
+const DECIDED_STATUSES = {
+  accept: new Set(['CANCELLATION_REQUEST_SUCCESS', 'CANCELLATION_REQUEST_COMPLETE']),
+  reject: new Set(['CANCELLATION_REQUEST_CANCEL']),
+};
+
+async function fetchCancellationById(ctx, cancelId, step) {
+  const body = await tiktokCall(ctx, 'POST', '/return_refund/202309/cancellations/search', {
+    query: { page_size: '10' },
+    body: { cancel_ids: [String(cancelId)] },
+    step,
+  });
+  return (body.data?.cancellations ?? []).find((c) => String(c.cancel_id) === String(cancelId)) ?? null;
+}
+
+/**
+ * Approves or rejects the buyer's cancellation request on one order, then
+ * reads it back. decision: 'accept' | 'reject'; reject needs rejectReason, a
+ * `name` from getTikTokCancelOptions (checked against TikTok's current list
+ * before writing).
+ *
+ * Returns { orderStatus, cancelState, alreadyResolved }.
+ */
+export async function decideTikTokBuyerCancel(store, orderId, decision, { rejectReason, comment } = {}, { sleep = defaultSleep } = {}) {
+  const logId = await logSyncStart(store.id, 'tiktok_buyer_cancel');
+  try {
+    if (!DECISION_NAMES[decision]) throw new TikTokStepError('validate', `Unknown decision "${decision}"`);
+    const ctx = await getTikTokContext(store, { deadline: Date.now() + 40_000 });
+
+    // 1. Live pre-read: is there still a request waiting for the seller?
+    const before = await fetchOpenCancellation(ctx, orderId, 'pre_decide_search');
+    if (!before || cancelStateOf(before) !== 'awaiting_seller') {
+      const order = await fetchOrderLive(ctx, orderId, 'pre_decide_order_read');
+      const patch = {
+        order_status: order.status ?? null,
+        ...(before ? cancelFieldsOf(before) : NO_CANCEL),
+        synced_at: new Date().toISOString(),
+      };
+      await updateOrderRow(store.id, orderId, patch, 'save_order');
+      const summary = `Buyer cancel ${decision} ${orderId}: nothing waiting for the seller (order ${order.status}, cancellation ${before?.cancel_status ?? 'none open'}) — already resolved`;
+      await logSyncComplete(logId, 'success', summary);
+      return { orderStatus: order.status ?? null, cancelState: patch.tiktok_cancel_state, alreadyResolved: true };
+    }
+    const cancelId = String(before.cancel_id);
+
+    // 2. Eligibility (and, for reject, the reason TikTok accepts right now).
+    const eligibility = await fetchDecisionEligibility(ctx, cancelId, 'decision_eligibility');
+    const allowed = decision === 'accept' ? eligibility.approve : eligibility.reject;
+    if (!allowed.eligible) {
+      throw new TikTokStepError('decision_eligibility', `TikTok won't allow this right now: ${allowed.reason}`, eligibility.body);
+    }
+    if (decision === 'reject') {
+      if (!rejectReason) throw new TikTokStepError('validate', 'Choose a reason for rejecting the cancellation.');
+      if (!allowed.rejectReasons.some((r) => r.name === rejectReason)) {
+        throw new TikTokStepError(
+          'validate',
+          'That reject reason is no longer offered by TikTok for this order — reopen Reject and choose again.',
+          { offered: allowed.rejectReasons.map((r) => r.name) }
+        );
+      }
+    }
+
+    // 3. Write, with one idempotency key across tiktokCall's throttle
+    //    retries. Its verdict is recorded, never acted on by itself.
+    let writeError = null;
+    try {
+      await tiktokCall(ctx, 'POST', `/return_refund/202309/cancellations/${encodeURIComponent(cancelId)}/${decision === 'accept' ? 'approve' : 'reject'}`, {
+        query: { idempotency_key: crypto.randomUUID() },
+        body:
+          decision === 'reject'
+            ? { reject_reason: rejectReason, ...(comment ? { comment: String(comment).slice(0, 500) } : {}) }
+            : undefined,
+        step: decision === 'accept' ? 'approve_cancel' : 'reject_cancel',
+      });
+    } catch (err) {
+      if (!(err instanceof TikTokStepError)) throw err;
+      writeError = err;
+    }
+
+    // 4. Read back the cancellation itself (polled briefly), then the order.
+    let after = null;
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      if (attempt > 0) await sleep(1500);
+      after = await fetchCancellationById(ctx, cancelId, 'post_decide_read');
+      if (after && DECIDED_STATUSES[decision].has(after.cancel_status)) break;
+      if (writeError && after?.cancel_status === 'CANCELLATION_REQUEST_PENDING') break;
+    }
+    if (!after || !DECIDED_STATUSES[decision].has(after.cancel_status)) {
+      throw new TikTokStepError(
+        writeError?.step ?? 'post_decide_read',
+        writeError
+          ? writeError.message
+          : `TikTok accepted the ${decision === 'accept' ? 'approval' : 'rejection'}, but the request still shows ${after?.cancel_status ?? 'nothing'} on read-back — check Seller Center before retrying.`,
+        writeError?.tiktokResponse ?? { read_back: after }
+      );
+    }
+
+    const order = await fetchOrderLive(ctx, orderId, 'post_decide_order_read');
+    const cancelState = cancelStateOf(after);
+    const patch = {
+      order_status: order.status ?? null,
+      ...(cancelState ? cancelFieldsOf(after) : NO_CANCEL),
+      synced_at: new Date().toISOString(),
+    };
+    await updateOrderRow(store.id, orderId, patch, 'save_order');
+
+    const summary = `Buyer cancel ${decision === 'accept' ? 'approved' : `rejected (${rejectReason})`} ${orderId}: cancellation ${after.cancel_status}, order ${order.status}${writeError ? ` (write reported "${writeError.message}" but read-back confirms)` : ''}${rateLimitNote(ctx.rateLimit)}`;
+    await logSyncComplete(logId, 'success', summary);
+    console.log('[tiktok-fulfil]', summary);
+    return { orderStatus: order.status ?? null, cancelState, alreadyResolved: false };
+  } catch (err) {
+    console.error(`[tiktok-fulfil] buyer cancel ${decision} ${orderId} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `Buyer cancel ${decision} ${orderId} failed at ${err.step ?? 'unknown'}: ${err.message}`);
     throw err;
   }
 }

@@ -1,4 +1,5 @@
-import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken } from './tiktok.js';
+import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken, loadShopCredentials } from './tiktok.js';
+import { reconcileTikTokCancellations } from './tiktokFulfil.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { acquireSyncLock, logSyncStart, logSyncComplete } from './shopeeSync.js';
 import { selectAllPaged, warnIfAtCap } from './supabaseSelect.js';
@@ -86,24 +87,8 @@ function warnIfUnknownStatus(rawStatus, orderId) {
 
 /* ------------------------------- Shop context ------------------------------- */
 
-/**
- * Loads the tiktok_shops row (shop_cipher) for a `stores` row of platform
- * 'tiktok'. Every TikTok API call needs shop_cipher alongside the access
- * token — TikTok rejects requests without it — so this runs first.
- */
-export async function loadShopCredentials(store) {
-  const { data: shop, error } = await supabaseAdmin
-    .from('tiktok_shops')
-    .select('shop_id, shop_cipher')
-    .eq('shop_id', store.shop_id)
-    .maybeSingle();
-
-  if (error) throw new Error(`Failed to load tiktok_shops row: ${error.message}`);
-  if (!shop) throw new Error(`No tiktok_shops row found for shop_id ${store.shop_id}`);
-  if (!shop.shop_cipher) throw new Error(`tiktok_shops row for shop_id ${store.shop_id} has no shop_cipher`);
-
-  return shop;
-}
+// loadShopCredentials lives in tiktok.js (shared with tiktokFulfil.js, which
+// this module imports — keeping it here would make the two import each other).
 
 /**
  * Loads `stores` rows for connected TikTok shops — mirrors how Shopee's
@@ -506,6 +491,27 @@ async function writeOrderBatch(storeId, tiktokOrders) {
 }
 
 /**
+ * Buyer cancellation requests don't change a TikTok order's status, so they
+ * can't ride on the order upsert above: reconcileTikTokCancellations
+ * (tiktokFulfil.js) sets/clears orders.tiktok_cancel_* from Search
+ * Cancellations after every order sync. It runs even when the order window
+ * was empty, and after the order sync's own sync_logs row is closed, so the
+ * two outcomes are logged separately.
+ *
+ * A reconcile failure is already in sync_logs (tiktok_cancel_sync, 'error')
+ * and the console; it is returned, not thrown, so it can't undo an order sync
+ * that succeeded. Not deadline-gated: it is one or two search calls, and
+ * skipping it would leave a cancelled parcel looking packable.
+ */
+async function syncCancellations(store) {
+  try {
+    return { ok: true, ...(await reconcileTikTokCancellations(store)) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
  * Syncs a single TikTok shop's recent orders (and their line items) into
  * Supabase. `store` must be a `stores` row with platform 'tiktok' — its
  * store.shop_id links to the tiktok_shops row that holds shop_cipher, and
@@ -547,7 +553,8 @@ export async function syncTikTokShopOrders(store, options = {}) {
 
     if (orderIds.length === 0) {
       await logSyncComplete(logId, 'success', 'No orders found in range');
-      return { storeId: store.id, orders: [], synced: 0, hasMore: listHasMore };
+      const cancelSync = await syncCancellations(store);
+      return { storeId: store.id, orders: [], synced: 0, hasMore: listHasMore, cancelSync };
     }
 
     const known = await classifyExistingOrders(store.id, orderIds.map((o) => String(o.id)));
@@ -593,7 +600,8 @@ export async function syncTikTokShopOrders(store, options = {}) {
       `[tiktok-sync] [${store.id}] done: synced ${savedOrders.length} orders in ${elapsed()}, hasMore=${hasMore}`
     );
 
-    return { storeId: store.id, orders: savedOrders, synced: savedOrders.length, hasMore };
+    const cancelSync = await syncCancellations(store);
+    return { storeId: store.id, orders: savedOrders, synced: savedOrders.length, hasMore, cancelSync };
   } catch (err) {
     console.error(`[tiktok-sync] [${store.id}] failed:`, err);
     await logSyncComplete(logId, 'error', err.message);

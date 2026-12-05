@@ -10,7 +10,13 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncTikTokShopOrders, getTikTokStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/tiktokSync.js';
-import { TikTokStepError, packTikTokOrder, fetchTikTokLabels } from './_lib/tiktokFulfil.js';
+import {
+  TikTokStepError,
+  packTikTokOrder,
+  fetchTikTokLabels,
+  getTikTokCancelOptions,
+  decideTikTokBuyerCancel,
+} from './_lib/tiktokFulfil.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 
 // Combines what used to be api/tiktok/auth.js and api/tiktok/callback.js into
@@ -37,8 +43,12 @@ function handler(req, res) {
   if (action === 'sync') return handleSync(req, res);
   if (action === 'pack') return handlePack(req, res);
   if (action === 'print-awb') return handlePrintAwb(req, res);
+  if (action === 'cancel-options') return handleCancelOptions(req, res);
+  if (action === 'buyer-cancel') return handleBuyerCancel(req, res);
 
-  return res.status(400).json({ error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack or print-awb' });
+  return res.status(400).json({
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options or buyer-cancel',
+  });
 }
 
 /* ------------------------------ Fulfilment ------------------------------ */
@@ -179,6 +189,67 @@ async function handlePrintAwb(req, res) {
     });
   } catch (err) {
     return sendFulfilError(res, err, { action: 'print-awb' });
+  }
+}
+
+// Read-only: whether Approve/Reject are allowed right now and the reject
+// reasons TikTok currently accepts, for the Orders page's reject picker.
+async function handleCancelOptions(req, res) {
+  const auth = await authorizeTikTokStore(req, res, 'cancel-options');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const options = await getTikTokCancelOptions(auth.store, order_sn);
+    return res.status(200).json({ success: true, order_sn, ...options });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'cancel-options', order_sn });
+  }
+}
+
+// Seller-facing wording for the order's state after a decision.
+function describeAfterDecision(result) {
+  if (result.cancelState === 'accepted_pending') return 'TikTok is finishing the cancellation';
+  return `the order is now ${result.orderStatus ?? 'updated'}`;
+}
+
+async function handleBuyerCancel(req, res) {
+  const auth = await authorizeTikTokStore(req, res, 'buyer-cancel');
+  if (!auth) return;
+
+  const { order_sn, decision, reject_reason, comment } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+  if (decision !== 'accept' && decision !== 'reject') {
+    return res.status(400).json({ success: false, error: 'decision must be accept or reject' });
+  }
+  if (decision === 'reject' && !reject_reason) {
+    return res.status(400).json({ success: false, error: 'reject_reason is required to reject' });
+  }
+
+  try {
+    const result = await decideTikTokBuyerCancel(auth.store, order_sn, decision, {
+      rejectReason: reject_reason,
+      comment,
+    });
+    const state = describeAfterDecision(result);
+    const message = result.alreadyResolved
+      ? `This cancellation was already resolved — ${state}.`
+      : decision === 'accept'
+        ? `Cancellation approved — ${state}.`
+        : `Cancellation rejected — ${state}.`;
+    return res.status(200).json({
+      success: true,
+      action: decision,
+      order_sn,
+      order_status: result.orderStatus,
+      cancel_state: result.cancelState,
+      already_resolved: result.alreadyResolved,
+      message,
+    });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: decision, order_sn });
   }
 }
 

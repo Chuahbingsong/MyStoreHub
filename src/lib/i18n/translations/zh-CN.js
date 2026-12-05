@@ -770,7 +770,7 @@ export default {
     flags: {
       waitingForPayment: '等待付款',
       autoCancelsAt: '{{date}} 自动取消',
-      cancelAcceptedPending: '已同意 —— Lazada 正在完成取消',
+      cancelAcceptedPending: '已同意 —— {{platform}} 正在完成取消',
       printed: '已打印',
       printedAt: '打印于 {{date}}',
       autoPackFailed: '自动打包失败 —— 需手动打包',
@@ -867,6 +867,20 @@ export default {
       error: {
         approve: '同意取消申请失败。',
         reject: '拒绝取消申请失败。',
+      },
+      rejectPicker: {
+        title: '拒绝订单 {{id}} 的取消申请？',
+        buyerReason: '买家理由：{{reason}}。',
+        deadline: '{{date}} 后 TikTok 将代为处理。',
+        loading: '正在向 TikTok 获取可用的拒绝理由…',
+        loadError: '无法从 TikTok 获取拒绝理由。',
+        notAllowed: 'TikTok 目前不允许拒绝：{{reason}}',
+        noReasons: 'TikTok 未提供可用的拒绝理由 —— 请在 TikTok 卖家中心处理。',
+        reasonLabel: '理由（TikTok 要求必填）',
+        commentLabel: '给 TikTok 的备注（可选）',
+        warning: '订单将回到履约流程，买家将收到包裹。此操作无法撤销。',
+        cancel: '取消',
+        confirm: '拒绝取消申请',
       },
       success: {
         approve: '已同意取消申请。',

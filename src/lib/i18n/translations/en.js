@@ -829,7 +829,7 @@ export default {
     flags: {
       waitingForPayment: 'Waiting for payment',
       autoCancelsAt: 'Auto-cancels {{date}}',
-      cancelAcceptedPending: 'Approved — Lazada finishing cancellation',
+      cancelAcceptedPending: 'Approved — {{platform}} finishing cancellation',
       printed: 'Printed',
       printedAt: 'Printed {{date}}',
       autoPackFailed: 'Auto-pack failed — needs manual Pack',
@@ -932,6 +932,20 @@ export default {
       error: {
         approve: 'Failed to approve cancellation.',
         reject: 'Failed to reject cancellation.',
+      },
+      rejectPicker: {
+        title: 'Reject cancellation of {{id}}?',
+        buyerReason: "Buyer's reason: {{reason}}.",
+        deadline: 'TikTok decides for you after {{date}}.',
+        loading: 'Asking TikTok which reasons it accepts…',
+        loadError: 'Could not load the reject reasons from TikTok.',
+        notAllowed: "TikTok won't allow a rejection right now: {{reason}}",
+        noReasons: 'TikTok offered no reject reasons for this request — reject it in TikTok Seller Center.',
+        reasonLabel: 'Reason (TikTok requires one)',
+        commentLabel: 'Note to TikTok (optional)',
+        warning: 'The order returns to fulfilment and the buyer is expected to receive it. This cannot be undone.',
+        cancel: 'Cancel',
+        confirm: 'Reject cancellation',
       },
       success: {
         approve: 'Cancellation approved.',

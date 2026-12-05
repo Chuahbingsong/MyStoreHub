@@ -177,6 +177,8 @@ export async function printAllUnprinted(user) {
     .in('store_id', storeIds)
     .eq('platform', 'tiktok')
     .in('order_status', TIKTOK_UNPRINTED_STATUSES)
+    // Open buyer cancellation -> Cancel Requests, not printable.
+    .is('tiktok_cancel_state', null)
     .or('awb_printed.is.null,awb_printed.eq.false')
     .not('platform_order_id', 'is', null);
 

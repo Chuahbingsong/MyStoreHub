@@ -257,10 +257,11 @@ export default function BulkPrint() {
       storesById[store.id] = store
     })
 
-    // A Lazada order with an open buyer cancellation sits in Orders' Cancel
-    // Requests tab, not Packed — no label for a parcel being cancelled. The
-    // server refuses it too (fetchLazadaLabels), this just keeps it off-screen.
-    const printable = (ordersRes.data ?? []).filter((o) => !o.lazada_cancel_state)
+    // A Lazada or TikTok order with an open buyer cancellation sits in Orders'
+    // Cancel Requests tab, not Packed — no label for a parcel being cancelled.
+    // The server refuses it too (fetchLazadaLabels / fetchTikTokLabels), this
+    // just keeps it off-screen.
+    const printable = (ordersRes.data ?? []).filter((o) => !o.lazada_cancel_state && !o.tiktok_cancel_state)
     setSections(buildSections(printable, storesById))
     setLoading(false)
     // `t` is a dependency because the load-failure toast above reads it. It
