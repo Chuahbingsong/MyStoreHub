@@ -42,6 +42,7 @@ import {
   logPrintAwbFailure,
   PRINTABLE_PLATFORMS,
   printAwbErrorMessage,
+  printAwbPath,
 } from '@/lib/awb'
 import {
   confirmPendingAwbPrint,
@@ -625,8 +626,33 @@ function ItemThumb({ image, alt, tint, className, onPreview, previewLabel }) {
 // sets differ: no seller-initiated Cancel at all (Lazada counts it against the
 // shop's rating), and Pack is gated on the raw Lazada status the pack API
 // accepts rather than on the tab.
-function renderLazadaActions(t, order, { grow, acting, onPack }) {
+function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing }) {
   const tab = getOrderTab(order)
+
+  // Same endpoint shape as Shopee's (printAwbPath picks api/lazada.js), so the
+  // Orders page's print handlers are shared. A label exists from `packed` on.
+  const printAwbButton = (className) => (
+    <Button
+      size="sm"
+      disabled={printing}
+      onClick={(e) => {
+        e.stopPropagation()
+        onPrintAWB?.(order)
+      }}
+      className={cn(ACTION_BTN_CLS, grow, className)}
+    >
+      {printing ? <Loader2 className="animate-spin" /> : <Printer />} {t('orders.actions.printAwb')}
+    </Button>
+  )
+
+  if (tab === 'inprocess') {
+    return printAwbButton('bg-[#2563EB] text-white hover:bg-[#2563EB]/90')
+  }
+
+  // Reprint, as on Shopee — confirmed live for shipped/delivered packages.
+  if (tab === 'shipped') {
+    return printAwbButton('bg-gray-200 text-[#1F2937] hover:bg-gray-300')
+  }
 
   if (tab === 'new' && order.statusKey === STATUS.TO_PACK) {
     return (
@@ -653,6 +679,8 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
       grow: fullWidth ? 'flex-1' : '',
       acting: actingId === order.id,
       onPack,
+      onPrintAWB,
+      printing: printingId === order.id,
     })
   }
 
@@ -1479,7 +1507,7 @@ export default function Orders() {
         return
       }
 
-      const res = await fetch(apiUrl('/api/shopee/print-awb'), {
+      const res = await fetch(apiUrl(printAwbPath(order.platform)), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,
@@ -1576,6 +1604,8 @@ export default function Orders() {
     }
     const { storeId, sameStoreOrders, realOrders } = selection
     const orderSnList = sameStoreOrders.map((order) => order.platform_order_id)
+    // One store per request, so one platform: the first selected order's.
+    const endpoint = printAwbPath(sameStoreOrders[0].platform)
 
     setBulkPrinting(true)
     try {
@@ -1588,7 +1618,7 @@ export default function Orders() {
         return
       }
 
-      const res = await fetch(apiUrl('/api/shopee/print-awb'), {
+      const res = await fetch(apiUrl(endpoint), {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${session.access_token}`,

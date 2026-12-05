@@ -11,7 +11,19 @@ import { apiUrl } from '@/lib/apiBase'
 // window between packing and courier pickup, and Lazada's document endpoint
 // returns an HTML label rather than the PDF this app's print pipeline
 // expects. Add a platform here once its own print-awb endpoint is wired up.
-export const PRINTABLE_PLATFORMS = ['shopee']
+export const PRINTABLE_PLATFORMS = ['shopee', 'lazada']
+
+/**
+ * The print-awb endpoint for a platform (raw slug or display label, any case).
+ * Both return the same response shapes, so everything after the fetch is
+ * shared. Lazada's lives on api/lazada.js because the project is at the
+ * serverless-function cap.
+ */
+export function printAwbPath(platform) {
+  return String(platform ?? '').toLowerCase() === 'lazada'
+    ? '/api/lazada?action=print-awb'
+    : '/api/shopee/print-awb'
+}
 
 // Browsers throttle or block a burst of downloads fired back to back.
 export const DOWNLOAD_STAGGER_MS = 800

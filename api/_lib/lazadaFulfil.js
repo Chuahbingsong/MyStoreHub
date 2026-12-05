@@ -1,3 +1,4 @@
+import { PDFDocument } from 'pdf-lib';
 import { LAZADA_APP_KEY, generateSign, getValidLazadaToken } from './lazada.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { COUNTRY_GATEWAYS, loadShopCredentials, collapseStatuses } from './lazadaSync.js';
@@ -371,6 +372,210 @@ export async function packLazadaOrder(store, orderSn) {
   } catch (err) {
     console.error(`[lazada-fulfil] pack ${orderSn} failed:`, err.message);
     await logSyncComplete(logId, 'error', `Pack ${orderSn} failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
+
+/* ------------------------------- Labels -------------------------------- */
+
+// /order/package/document/get takes at most 20 packages per call.
+const LABEL_BATCH_SIZE = 20;
+// /orders/items/get takes at most 50 order ids per call.
+const ITEMS_BATCH_SIZE = 50;
+
+// Item statuses that can carry a printable label: anything from packed
+// onward that still has a package. Reprints of shipped/delivered labels were
+// confirmed live.
+const LABEL_ITEM_STATUSES = new Set(['packed', 'ready_to_ship', 'shipped', 'delivered', 'confirmed']);
+
+function chunk(array, size) {
+  const out = [];
+  for (let i = 0; i < array.length; i += size) out.push(array.slice(i, i + size));
+  return out;
+}
+
+/**
+ * One label call for up to 20 packages, returning the PDF bytes.
+ *
+ * Confirmed live: with doc_type PDF, result.data.file is base64 of an HTML
+ * <iframe> wrapper, NOT the PDF. The PDF itself is behind result.data.pdf_url,
+ * a signed URL on sellercenter.lazada.com.my that a plain GET downloads
+ * (HTTP 200, application/pdf, no cookie needed) and that expires in about two
+ * weeks — so it is fetched here, server-side, and never handed to the client.
+ *
+ * Verified before returning: the bytes start with %PDF-, pdf-lib can parse
+ * them, and the page count is at least the number of packages asked for
+ * (Lazada returns one A6 page per package). A shorter document means a label
+ * is missing, and the batch is treated as failed rather than partly printed.
+ */
+async function fetchLabelPdf(ctx, packageIds) {
+  const body = await lazadaCall(
+    ctx,
+    '/order/package/document/get',
+    {
+      getDocumentReq: JSON.stringify({
+        doc_type: 'PDF',
+        packages: packageIds.map((package_id) => ({ package_id })),
+      }),
+    },
+    { method: 'POST', step: 'get_label' }
+  );
+  const data = requireResult(body, 'get_label');
+
+  if (!data.pdf_url) {
+    throw new LazadaStepError('get_label', 'Lazada reported success but returned no pdf_url', body);
+  }
+
+  const url = String(data.pdf_url).replace(/&amp;/g, '&');
+  let response;
+  let buffer;
+  try {
+    response = await fetch(url);
+    buffer = Buffer.from(await response.arrayBuffer());
+  } catch (err) {
+    throw new LazadaStepError('download_label', `Failed to download the label PDF: ${err.message}`);
+  }
+
+  if (!response.ok || buffer.subarray(0, 5).toString('latin1') !== '%PDF-') {
+    throw new LazadaStepError(
+      'download_label',
+      `Label download was not a PDF (HTTP ${response.status}, content-type ${response.headers.get('content-type')}, ${buffer.length} bytes)`
+    );
+  }
+
+  let pageCount;
+  try {
+    pageCount = (await PDFDocument.load(buffer, { ignoreEncryption: true })).getPageCount();
+  } catch (err) {
+    throw new LazadaStepError('download_label', `Label PDF could not be parsed: ${err.message}`);
+  }
+  if (pageCount < packageIds.length) {
+    throw new LazadaStepError(
+      'download_label',
+      `Label PDF has ${pageCount} page(s) for ${packageIds.length} package(s) — a label is missing`
+    );
+  }
+
+  console.log(`[lazada-fulfil] label ok: ${packageIds.length} package(s), ${pageCount} page(s), ${buffer.length} bytes`);
+  return buffer;
+}
+
+/**
+ * Labels for a list of one store's orders, ready to send to the device.
+ *
+ * Package ids come from a live item read, not from orders.package_number,
+ * so a repacked parcel can never print its old label and a multi-package order
+ * prints every package. Lazada lets couriers mix in one document (a LEX + J&T
+ * batch came back as one PDF live), so the only split is the 20-package
+ * limit. A failed batch is retried one package at a time, so one bad
+ * package doesn't block the rest.
+ *
+ * An order counts as printed only when EVERY one of its packages printed.
+ *
+ * Returns { pdfs: Buffer[] (in order), printedOrderSns, failed, skipped },
+ * where failed/skipped are [{ order_sn, reason }] — the shape the client's
+ * describeFailedOrders() reads. Never marks anything printed: that stays
+ * with confirm-awb-printed, after the PDF reaches the device.
+ */
+export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity } = {}) {
+  const logId = await logSyncStart(store.id, 'lazada_print_awb');
+  try {
+    const ctx = await getLazadaContext(store);
+
+    // 1. Live item read -> packages per order.
+    const itemsByOrder = new Map();
+    for (const batch of chunk(orderSns.map(String), ITEMS_BATCH_SIZE)) {
+      const got = await fetchItemsLive(ctx, batch, 'label_read_items');
+      for (const [id, items] of got) itemsByOrder.set(id, items);
+    }
+
+    const skipped = [];
+    const packagesByOrder = new Map();
+    for (const sn of orderSns.map(String)) {
+      const items = itemsByOrder.get(sn);
+      if (!items || items.length === 0) {
+        skipped.push({ order_sn: sn, reason: 'Lazada returned no items for this order' });
+        continue;
+      }
+      if (items.some((i) => i.need_cancel_confirm === true)) {
+        skipped.push({ order_sn: sn, reason: 'Buyer has asked to cancel — answer the request first' });
+        continue;
+      }
+      const packages = packageIdsOf(items.filter((i) => LABEL_ITEM_STATUSES.has(i.status)));
+      if (packages.length === 0) {
+        const statuses = [...new Set(items.map((i) => i.status))].join(', ');
+        skipped.push({ order_sn: sn, reason: `No label yet — order is ${statuses} on Lazada (pack it first)` });
+        continue;
+      }
+      packagesByOrder.set(sn, packages);
+    }
+
+    // 2. Labels, 20 packages at a time, in the caller's order.
+    const allPackages = [...packagesByOrder.values()].flat();
+    const printedPackages = new Set();
+    const packageErrors = new Map();
+    // Each entry remembers which packages it covers, so a single-package PDF
+    // can be dropped below if its order did not fully print.
+    const pieces = [];
+
+    for (const batch of chunk(allPackages, LABEL_BATCH_SIZE)) {
+      if (Date.now() >= deadline) {
+        for (const p of batch) packageErrors.set(p, 'Ran out of time this run — print again to continue');
+        continue;
+      }
+      try {
+        pieces.push({ pdf: await fetchLabelPdf(ctx, batch), packages: batch });
+        batch.forEach((p) => printedPackages.add(p));
+      } catch (err) {
+        if (batch.length === 1) {
+          packageErrors.set(batch[0], err.message);
+          continue;
+        }
+        console.error(`[lazada-fulfil] label batch of ${batch.length} failed (${err.message}); retrying one package at a time`);
+        for (const p of batch) {
+          try {
+            pieces.push({ pdf: await fetchLabelPdf(ctx, [p]), packages: [p] });
+            printedPackages.add(p);
+          } catch (single) {
+            packageErrors.set(p, single.message);
+          }
+        }
+      }
+    }
+
+    // 3. Order-level outcome.
+    const printedOrderSns = [];
+    const failed = [];
+    for (const [sn, packages] of packagesByOrder) {
+      const missing = packages.filter((p) => !printedPackages.has(p));
+      if (missing.length === 0) printedOrderSns.push(sn);
+      else failed.push({ order_sn: sn, reason: missing.map((p) => `${p}: ${packageErrors.get(p) ?? 'not printed'}`).join('; ') });
+    }
+
+    // A partly printed multi-package order is reported failed and stays
+    // unprinted, so its surviving labels must not go out either — otherwise
+    // half an order gets a label nobody records. Only per-package fallback
+    // PDFs can be partial (a multi-package PDF only exists when its whole
+    // batch succeeded), so dropping is per piece.
+    const failedOrderPackages = new Set(
+      failed.flatMap((f) => packagesByOrder.get(f.order_sn) ?? [])
+    );
+    const pdfs = pieces
+      .filter((piece) => !piece.packages.some((p) => failedOrderPackages.has(p)))
+      .map((piece) => piece.pdf);
+
+    const summary = `Labels: ${printedOrderSns.length}/${orderSns.length} order(s) printed (${printedPackages.size} package(s), ${pdfs.length} PDF(s)), ${failed.length} failed, ${skipped.length} skipped`;
+    await logSyncComplete(
+      logId,
+      printedOrderSns.length > 0 ? 'success' : 'error',
+      `${summary}${failed.length ? ` | failed: ${failed.map((f) => `${f.order_sn} ${f.reason}`).join(' / ')}` : ''}${skipped.length ? ` | skipped: ${skipped.map((s) => `${s.order_sn} ${s.reason}`).join(' / ')}` : ''}`.slice(0, 4000)
+    );
+    console.log('[lazada-fulfil]', summary);
+
+    return { pdfs, printedOrderSns, failed, skipped };
+  } catch (err) {
+    console.error(`[lazada-fulfil] labels for store ${store.id} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `Labels failed at ${err.step ?? 'unknown'}: ${err.message}`);
     throw err;
   }
 }

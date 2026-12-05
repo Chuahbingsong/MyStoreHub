@@ -12,7 +12,8 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/lazadaSync.js';
-import { LazadaStepError, packLazadaOrder } from './_lib/lazadaFulfil.js';
+import { LazadaStepError, packLazadaOrder, fetchLazadaLabels } from './_lib/lazadaFulfil.js';
+import { mergePdfBuffers } from './_lib/awbMerge.js';
 
 // Combines what would otherwise be api/lazada/auth.js and
 // api/lazada/callback.js into one Vercel function (dispatched on ?action=),
@@ -34,9 +35,10 @@ function handler(req, res) {
   if (action === 'sync') return handleSync(req, res);
   if (action === 'status') return handleStatus(req, res);
   if (action === 'pack') return handlePack(req, res);
+  if (action === 'print-awb') return handlePrintAwb(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status or pack',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status, pack or print-awb',
   });
 }
 
@@ -114,6 +116,66 @@ function sendFulfilError(res, err, extra = {}) {
     lazada_response: err instanceof LazadaStepError ? err.lazadaResponse : null,
     ...extra,
   });
+}
+
+// One request's ceiling: 100 orders is five label calls of 20 packages plus
+// two item reads, comfortably inside the 60s function limit.
+const MAX_PRINT_ORDERS = 100;
+
+/**
+ * Labels for one Lazada store's orders, in the SAME two response shapes as
+ * api/shopee/print-awb.js, so the client's delivery code (deliverPdf,
+ * downloadAwbResponse, confirm-awb-printed) handles both platforms alike:
+ *   - one clean order -> inline application/pdf
+ *   - anything else   -> JSON { success, printed_order_sn_list, pdf_base64, failed, skipped_orders }
+ * Nothing is marked printed here — see api/shopee/confirm-awb-printed.js.
+ */
+async function handlePrintAwb(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'print-awb');
+  if (!auth) return;
+
+  const { order_sn_list } = req.body ?? {};
+  if (!Array.isArray(order_sn_list) || order_sn_list.length === 0) {
+    return res.status(400).json({ success: false, error: 'order_sn_list must be a non-empty array' });
+  }
+  if (order_sn_list.length > MAX_PRINT_ORDERS) {
+    return res
+      .status(400)
+      .json({ success: false, error: `At most ${MAX_PRINT_ORDERS} orders per print — select fewer and print again` });
+  }
+
+  try {
+    const { pdfs, printedOrderSns, failed, skipped } = await fetchLazadaLabels(auth.store, order_sn_list, {
+      deadline: Date.now() + 45_000,
+    });
+
+    const merged = pdfs.length > 0 ? await mergePdfBuffers(pdfs) : null;
+    if (!merged || printedOrderSns.length === 0) {
+      return res.status(422).json({
+        success: false,
+        step: 'get_label',
+        error: 'No Lazada label could be produced for these orders.',
+        failed,
+        skipped_orders: skipped,
+      });
+    }
+
+    if (order_sn_list.length === 1 && failed.length === 0 && skipped.length === 0) {
+      res.setHeader('Content-Type', 'application/pdf');
+      res.setHeader('Content-Disposition', `inline; filename="awb-${printedOrderSns[0]}.pdf"`);
+      return res.status(200).send(merged);
+    }
+
+    return res.status(200).json({
+      success: true,
+      printed_order_sn_list: printedOrderSns,
+      pdf_base64: merged.toString('base64'),
+      failed,
+      skipped_orders: skipped,
+    });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'print-awb' });
+  }
 }
 
 async function handlePack(req, res) {
