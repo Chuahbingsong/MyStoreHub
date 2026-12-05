@@ -29,6 +29,13 @@ export const PLATFORM_DISPLAY = {
   Website: { dotClass: 'bg-violet-500', letter: 'W', badgeClass: 'bg-violet-500' },
 }
 
+// Raw `platform` values whose API masks every buyer field (name, phone,
+// address come back as `A**b`, `+60****12`). The AWB label is the only place
+// the full details exist, so the order card shows the masked name plus the
+// city and a "hidden by <platform>" note instead of empty phone/address lines.
+// Platform-level, never inferred from asterisks in the name.
+export const BUYER_MASKED_PLATFORMS = new Set(['lazada', 'tiktok'])
+
 export function platformLabel(platform) {
   return PLATFORM_LABELS[platform] ?? platform
 }

@@ -17,6 +17,7 @@ import {
   SHEET_CLOSE_SAFE_TOP,
 } from '@/components/ui/sheet'
 import PrintAwbConfirmDialog from '@/components/PrintAwbConfirmDialog'
+import TikTokRejectCancelDialog from '@/components/TikTokRejectCancelDialog'
 import PrintAwbMarkPrintedDialog from '@/components/PrintAwbMarkPrintedDialog'
 import PullToRefresh from '@/components/PullToRefresh'
 import { QtyMark } from '@/components/MultiQty'
@@ -52,7 +53,7 @@ import {
 } from '@/lib/awbPrintPrompt'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 import { useDateTime } from '@/lib/i18n/datetime'
-import { PLATFORM_LABELS, platformDisplayName } from '@/lib/orderDisplay'
+import { BUYER_MASKED_PLATFORMS, PLATFORM_LABELS, platformDisplayName } from '@/lib/orderDisplay'
 import { STATUS, statusKeyFor, isNewOrderStatusKey } from '@/lib/orderStatus'
 
 const AUTO_SYNC_INTERVAL_MS = 60_000
@@ -415,13 +416,32 @@ const LAZADA_ACTIONS = {
   reject_buyer_cancel: 'buyer-cancel',
 }
 
-async function postLazadaAction(session, order, action) {
-  const lazadaAction = LAZADA_ACTIONS[action]
-  if (!lazadaAction) {
-    return { ok: false, error: `“${action}” is not available for Lazada orders in this app.`, data: {} }
+// TikTok's live on api/tiktok.js the same way. 'ship' is Ship Package
+// (arrange shipment) — on TikTok that single call is the whole of Pack; there
+// is no separate ready-to-ship step. No seller-initiated cancel here either.
+const TIKTOK_ACTIONS = {
+  ship: 'pack',
+  accept_buyer_cancel: 'buyer-cancel',
+  reject_buyer_cancel: 'buyer-cancel',
+}
+
+// Display label (order.platform) -> the api/<slug>.js function and its
+// ?action= names.
+const ACTION_ENDPOINTS = {
+  Lazada: { slug: 'lazada', actions: LAZADA_ACTIONS },
+  TikTok: { slug: 'tiktok', actions: TIKTOK_ACTIONS },
+}
+
+// extra: { rejectReason, comment } — TikTok's reject needs a reason from its
+// current list (see TikTokRejectCancelDialog); Lazada ignores both.
+async function postPlatformAction(session, order, action, extra = {}) {
+  const { slug, actions } = ACTION_ENDPOINTS[order.platform]
+  const platformAction = actions[action]
+  if (!platformAction) {
+    return { ok: false, error: `“${action}” is not available for ${order.platform} orders in this app.`, data: {} }
   }
 
-  const res = await fetch(apiUrl(`/api/lazada?action=${lazadaAction}`), {
+  const res = await fetch(apiUrl(`/api/${slug}?action=${platformAction}`), {
     method: 'POST',
     headers: {
       Authorization: `Bearer ${session.access_token}`,
@@ -431,8 +451,12 @@ async function postLazadaAction(session, order, action) {
       store_id: order.store_id,
       order_sn: order.platform_order_id,
       // Only read by ?action=buyer-cancel.
-      ...(lazadaAction === 'buyer-cancel'
-        ? { decision: action === 'accept_buyer_cancel' ? 'accept' : 'reject' }
+      ...(platformAction === 'buyer-cancel'
+        ? {
+            decision: action === 'accept_buyer_cancel' ? 'accept' : 'reject',
+            ...(extra.rejectReason ? { reject_reason: extra.rejectReason } : {}),
+            ...(extra.comment ? { comment: extra.comment } : {}),
+          }
         : {}),
     }),
   })
@@ -440,7 +464,7 @@ async function postLazadaAction(session, order, action) {
 
   if (!res.ok || !data.success) {
     console.log(
-      `[lazada-action] ${lazadaAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
+      `[${slug}-action] ${platformAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
       '\nerror:',
       data.error,
       '\nfull response:',
@@ -451,9 +475,9 @@ async function postLazadaAction(session, order, action) {
   return { ok: res.ok && data.success, error: data.error, data }
 }
 
-async function postOrderAction(session, order, action) {
+async function postOrderAction(session, order, action, extra = {}) {
   // order.platform is the display label (PLATFORM_LABELS), not the raw slug.
-  if (order.platform === 'Lazada') return postLazadaAction(session, order, action)
+  if (ACTION_ENDPOINTS[order.platform]) return postPlatformAction(session, order, action, extra)
 
   const res = await fetch(apiUrl('/api/shopee/order-action'), {
     method: 'POST',
@@ -484,9 +508,9 @@ async function postOrderAction(session, order, action) {
 }
 
 
-// Buyer line on the card and the detail sheet. For Lazada, whose API masks the
-// buyer, it folds the city in ("A**b · Banting") because the phone and
-// address lines below are replaced by the hidden-by-Lazada note.
+// Buyer line on the card and the detail sheet. For Lazada and TikTok, whose
+// APIs mask the buyer, it folds the city in ("A**b · Banting") because the
+// phone and address lines below are replaced by the hidden-by-platform note.
 function buyerHeadline(t, order) {
   const name = order.buyer ?? t('orders.unknownBuyer')
   if (!order.buyerHidden || !order.region || order.region === '-') return name
@@ -501,6 +525,7 @@ function mapSupabaseOrder(row, storeNames) {
   const mappedStatusKey = statusKeyFor(row.platform, row.order_status, {
     shippedAt: row.shipped_at,
     lazadaCancelState: row.lazada_cancel_state,
+    tiktokCancelState: row.tiktok_cancel_state,
   })
 
   // Never let an unrecognized status make the order vanish: fall back to the
@@ -545,10 +570,10 @@ function mapSupabaseOrder(row, storeNames) {
     platform_order_id: row.platform_order_id,
     platform,
     buyer: row.buyer_name || null,
-    // Lazada masks every buyer field its API returns (see lazadaSync.js's
-    // mapOrderToRow); the label it renders is the only place the full
-    // details exist. Platform-level, not inferred from the name's asterisks.
-    buyerHidden: row.platform === 'lazada',
+    // Lazada and TikTok mask every buyer field their APIs return (see
+    // BUYER_MASKED_PLATFORMS); the AWB label is the only place the full
+    // details exist.
+    buyerHidden: BUYER_MASKED_PLATFORMS.has(row.platform),
     phone: row.buyer_phone || '-',
     address: row.shipping_address || '-',
     region: row.region || '-',
@@ -586,10 +611,12 @@ function mapSupabaseOrder(row, storeNames) {
     buyerCancelReason: row.buyer_cancel_reason || undefined,
     cancelReason: row.cancel_reason || undefined,
     cancelBy: row.cancel_by || undefined,
-    // Lazada only: 'awaiting_seller' (Approve/Reject due) or 'accepted_pending'
-    // (approved, Lazada finishing it), and when Lazada auto-cancels.
-    lazadaCancelState: row.lazada_cancel_state || undefined,
-    cancelDeadline: row.lazada_cancel_deadline || null,
+    // Lazada and TikTok: 'awaiting_seller' (Approve/Reject due) or
+    // 'accepted_pending' (approved, the platform finishing it), and when the
+    // platform decides on the seller's behalf. Each column is only ever set
+    // for its own platform.
+    cancelState: row.lazada_cancel_state || row.tiktok_cancel_state || undefined,
+    cancelDeadline: row.lazada_cancel_deadline || row.tiktok_cancel_deadline || null,
     // Buyer's own checkout note. Auto-pack skips any order with one (see
     // api/_lib/autoPack.js) — surfaced prominently here since it's the reason
     // a human needs to pack the order instead.
@@ -662,7 +689,7 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
   // waiting on the seller: once approved ('accepted_pending') there is
   // nothing left to decide, so the card shows no buttons.
   if (tab === 'cancelRequests') {
-    if (order.lazadaCancelState !== 'awaiting_seller') return null
+    if (order.cancelState !== 'awaiting_seller') return null
     const decisionButton = (decision, labelText) => (
       <Button
         size="sm"
@@ -752,6 +779,77 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
   return null
 }
 
+// TikTok's buttons. Pack = Ship Package (arrange shipment); there is no
+// Ready to Ship step on TikTok, and no seller-initiated Cancel. Gated on the
+// raw TikTok status each API accepts, like Lazada's.
+function renderTikTokActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onBuyerCancel }) {
+  const tab = getOrderTab(order)
+
+  // Same neutral, identical Approve/Reject styling as Shopee and Lazada, only
+  // while TikTok is waiting on the seller. Reject opens the reason picker
+  // (handleBuyerCancel routes it) because TikTok requires a reason.
+  if (tab === 'cancelRequests') {
+    if (order.cancelState !== 'awaiting_seller') return null
+    const decisionButton = (decision, labelText) => (
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onBuyerCancel?.(order, decision)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'border-[#E8E6E1] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : null} {labelText}
+      </Button>
+    )
+    return (
+      <>
+        {decisionButton('accept', t('orders.actions.approve'))}
+        {decisionButton('reject', t('orders.actions.reject'))}
+      </>
+    )
+  }
+
+  // A TikTok label exists only between Pack and courier pickup — TikTok
+  // refuses it once collected — so Print AWB shows for AWAITING_COLLECTION
+  // only, and there is no reprint from the Shipped tab (unlike Shopee/Lazada).
+  if (tab === 'inprocess' && order.rawStatus === 'AWAITING_COLLECTION') {
+    return (
+      <Button
+        size="sm"
+        disabled={printing}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPrintAWB?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {printing ? <Loader2 className="animate-spin" /> : <Printer />} {t('orders.actions.printAwb')}
+      </Button>
+    )
+  }
+
+  if (tab === 'new' && order.rawStatus === 'AWAITING_SHIPMENT') {
+    return (
+      <Button
+        size="sm"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPack?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : <Package />} {t('orders.actions.pack')}
+      </Button>
+    )
+  }
+
+  return null
+}
+
 function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, onReadyToShip, actingId } = {}) {
   if (order.platform === 'Lazada') {
     return renderLazadaActions(t, order, {
@@ -765,21 +863,27 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
     })
   }
 
-  // TikTok orders are read-only for now: Pack/Cancel/Approve/Reject all go
-  // through postOrderAction, which only knows Shopee and Lazada, and Print
-  // AWB has no TikTok endpoint.
-  //
-  // Website orders have no actions for a DIFFERENT reason, and it is not a
-  // missing integration: catsplaytoy.com parcels are packed and labelled by
-  // hand on purpose. There is no AWB to print (PRINTABLE_PLATFORMS in
-  // src/lib/awb.js is Shopee-only) and nothing to ship_order against, so the
+  if (order.platform === 'TikTok') {
+    return renderTikTokActions(t, order, {
+      grow: fullWidth ? 'flex-1' : '',
+      acting: actingId === order.id,
+      onPack,
+      onPrintAWB,
+      printing: printingId === order.id,
+      onBuyerCancel,
+    })
+  }
+
+  // Website orders have no actions, and it is not a missing integration: catsplaytoy.com parcels are packed and labelled by
+  // hand on purpose. There is no AWB to print (website is not in
+  // PRINTABLE_PLATFORMS in src/lib/awb.js) and nothing to ship_order against, so the
   // card deliberately shows no buttons rather than buttons that would fail.
   // Status changes arrive from the site's own webhook instead.
   //
   // order.platform is the display label set in mapSupabaseOrder
-  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Website', not the
-  // raw 'tiktok'/'website' platform column values.
-  if (order.platform === 'TikTok' || order.platform === 'Website') {
+  // (PLATFORM_LABELS), so this compares against 'Website', not the raw
+  // 'website' platform column value.
+  if (order.platform === 'Website') {
     return null
   }
 
@@ -1040,16 +1144,17 @@ function OrderCard({
         {t('orders.flags.waitingForPayment')}
       </span>
     ),
-    // Lazada auto-cancels an unanswered request at cancel_trigger_time — the
-    // seller needs to see that deadline next to Approve/Reject.
-    order.lazadaCancelState === 'awaiting_seller' && order.cancelDeadline && (
+    // Lazada auto-cancels an unanswered request at cancel_trigger_time, and
+    // TikTok decides after its seller deadline — the seller needs to see that
+    // deadline next to Approve/Reject.
+    order.cancelState === 'awaiting_seller' && order.cancelDeadline && (
       <span key="cancel-deadline" className={cn(BADGE_CLS, 'bg-red-500/15 text-red-700')}>
         {t('orders.flags.autoCancelsAt', { date: formatDateTime(order.cancelDeadline) })}
       </span>
     ),
-    order.lazadaCancelState === 'accepted_pending' && (
+    order.cancelState === 'accepted_pending' && (
       <span key="cancel-accepted" className={cn(BADGE_CLS, 'bg-gray-200 text-gray-600')}>
-        {t('orders.flags.cancelAcceptedPending')}
+        {t('orders.flags.cancelAcceptedPending', { platform: order.platform })}
       </span>
     ),
     order.awbPrinted && (
@@ -1118,7 +1223,9 @@ function OrderCard({
             {buyerHeadline(t, order)}
           </p>
           {order.buyerHidden ? (
-            <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+            <p className="mt-0.5 text-xs text-[#6B7280]">
+              {t('orders.buyerHidden', { platform: platformDisplayName(t, order.platform) })}
+            </p>
           ) : (
             <>
               <p className="mt-0.5 text-xs text-[#6B7280]">{order.phone}</p>
@@ -1297,6 +1404,7 @@ export default function Orders() {
   const [printingId, setPrintingId] = useState(null)
   const [bulkPrinting, setBulkPrinting] = useState(false)
   const [printConfirm, setPrintConfirm] = useState(null) // { count, run } | null
+  const [tiktokRejectOrder, setTiktokRejectOrder] = useState(null) // order | null
   const pendingAwbPrint = usePendingAwbPrint()
   const [printedFilter, setPrintedFilter] = useState(ALL_FILTER)
   const [actingId, setActingId] = useState(null)
@@ -1832,13 +1940,15 @@ export default function Orders() {
         return
       }
 
-      // Lazada's success is the server's read-back, which carries the
-      // tracking number Lazada allocated — show it so the seller can match
-      // the parcel.
+      // Lazada's and TikTok's success is the server's read-back, which
+      // carries the tracking number the platform allocated — show it so the
+      // seller can match the parcel.
       toast.success(
         order.platform === 'Lazada'
           ? t('orders.pack.successLazada', { tracking: data?.trackingNumber ?? '—' })
-          : t('orders.pack.success')
+          : order.platform === 'TikTok'
+            ? t('orders.pack.successTikTok', { tracking: data?.trackingNumber ?? '—' })
+            : t('orders.pack.success')
       )
       await refetchOrders()
     } catch (err) {
@@ -1960,9 +2070,18 @@ export default function Orders() {
   // outcome (approved / rejected / already-resolved) we refetch, which
   // replaces this row with its true status and retires the buttons rather than
   // leaving a stale row the seller could click again.
-  async function handleBuyerCancel(order, decision) {
+  // extra.rejectReason set = coming back from TikTokRejectCancelDialog, which
+  // was itself the confirmation step.
+  async function handleBuyerCancel(order, decision, extra = {}) {
     if (!order.platform_order_id || !order.store_id) {
       toast.error(t('orders.buyerCancel.realOrdersOnly'))
+      return
+    }
+
+    // TikTok's reject needs a reason chosen from TikTok's live list: open the
+    // picker first; it calls back here with extra.rejectReason.
+    if (order.platform === 'TikTok' && decision === 'reject' && !extra.rejectReason) {
+      setTiktokRejectOrder(order)
       return
     }
 
@@ -1977,7 +2096,7 @@ export default function Orders() {
       reason,
     })
 
-    if (!window.confirm(confirmMsg)) return
+    if (!extra.rejectReason && !window.confirm(confirmMsg)) return
 
     setActingId(order.id)
     try {
@@ -1993,7 +2112,8 @@ export default function Orders() {
       const { ok, error, data } = await postOrderAction(
         session,
         order,
-        decision === 'accept' ? 'accept_buyer_cancel' : 'reject_buyer_cancel'
+        decision === 'accept' ? 'accept_buyer_cancel' : 'reject_buyer_cancel',
+        extra
       )
 
       // Always refetch: whether it succeeded, was already resolved, or failed,
@@ -2528,7 +2648,9 @@ export default function Orders() {
                     {buyerHeadline(t, selectedOrder)}
                   </p>
                   {selectedOrder.buyerHidden ? (
-                    <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+                    <p className="mt-0.5 text-xs text-[#6B7280]">
+                      {t('orders.buyerHidden', { platform: platformDisplayName(t, selectedOrder.platform) })}
+                    </p>
                   ) : (
                     <>
                       <p className="mt-0.5 text-xs text-[#6B7280]">{selectedOrder.phone}</p>
@@ -2736,6 +2858,18 @@ export default function Orders() {
           )}
         </SheetContent>
       </Sheet>
+
+      {tiktokRejectOrder && (
+        <TikTokRejectCancelDialog
+          order={tiktokRejectOrder}
+          onCancel={() => setTiktokRejectOrder(null)}
+          onConfirm={(extra) => {
+            const order = tiktokRejectOrder
+            setTiktokRejectOrder(null)
+            handleBuyerCancel(order, 'reject', extra)
+          }}
+        />
+      )}
 
       <PrintAwbConfirmDialog
         open={Boolean(printConfirm)}

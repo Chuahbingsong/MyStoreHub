@@ -530,13 +530,13 @@ export default {
     // One sentence with both counts, rather than fragments concatenated in
     // JSX: en and zh-CN order these differently.
     summary: '{{orders}} order(s) across {{groups}} group(s)',
-    perChannelNote: 'Shopee prints one file per logistics channel, so each group is printed separately. Lazada puts every courier of a shop in one file.',
+    perChannelNote: 'Shopee prints one file per logistics channel, so each group is printed separately. Lazada and TikTok put every courier of a shop in one file.',
     allCouriers: 'All couriers',
     preparingMerged: 'Preparing one file...',
     printMerged: 'Print all unprinted as one file',
     printMergedCount: 'Print all unprinted as one file ({{count}})',
-    mergeUnavailable: 'Nothing here can be merged yet — a label exists once Shopee has processed the order or it is packed on Lazada.',
-    mergeAvailable: 'Every Shopee and Lazada label above, merged into a single PDF, sorted by courier so the printed stack is already grouped.',
+    mergeUnavailable: 'Nothing here can be merged yet — a label exists once Shopee has processed the order, it is packed on Lazada, or shipment is arranged on TikTok (until the courier collects it).',
+    mergeAvailable: 'Every Shopee, Lazada and TikTok label above, merged into a single PDF, sorted by courier so the printed stack is already grouped.',
     loadError: 'Failed to load orders.',
     loginRequired: 'You must be logged in to print.',
     printError: 'Failed to print labels.',
@@ -585,7 +585,7 @@ export default {
     // Placeholders only. The buyer's name and the product name are Shopee DATA
     // and render untouched; these fill in when the field is empty.
     unknownBuyer: 'Unknown Buyer',
-    buyerHiddenLazada: 'Buyer details hidden by Lazada — see AWB label',
+    buyerHidden: 'Buyer details hidden by {{platform}} — see AWB label',
     unnamedItem: 'Unnamed item',
     unknownStatus: 'Unknown',
     fields: {
@@ -734,7 +734,7 @@ export default {
       'Showing the {{count}} most recent orders only — older ones are not loaded, so counts and search below exclude them.',
     // Placeholders for empty Shopee fields; real values render untouched.
     unknownBuyer: 'Unknown Buyer',
-    buyerHiddenLazada: 'Buyer details hidden by Lazada — see AWB label',
+    buyerHidden: 'Buyer details hidden by {{platform}} — see AWB label',
     unnamedItem: 'Item',
     copyTracking: 'Copy tracking number',
     viewImage: 'View larger image',
@@ -829,7 +829,7 @@ export default {
     flags: {
       waitingForPayment: 'Waiting for payment',
       autoCancelsAt: 'Auto-cancels {{date}}',
-      cancelAcceptedPending: 'Approved — Lazada finishing cancellation',
+      cancelAcceptedPending: 'Approved — {{platform}} finishing cancellation',
       printed: 'Printed',
       printedAt: 'Printed {{date}}',
       autoPackFailed: 'Auto-pack failed — needs manual Pack',
@@ -894,6 +894,7 @@ export default {
       error: 'Failed to arrange shipment.',
       success: 'Shipment arranged — Shopee notified',
       successLazada: 'Packed on Lazada — tracking {{tracking}}',
+      successTikTok: 'Shipment arranged on TikTok — tracking {{tracking}}',
     },
     rts: {
       error: 'Failed to mark Ready to Ship.',
@@ -931,6 +932,20 @@ export default {
       error: {
         approve: 'Failed to approve cancellation.',
         reject: 'Failed to reject cancellation.',
+      },
+      rejectPicker: {
+        title: 'Reject cancellation of {{id}}?',
+        buyerReason: "Buyer's reason: {{reason}}.",
+        deadline: 'TikTok decides for you after {{date}}.',
+        loading: 'Asking TikTok which reasons it accepts…',
+        loadError: 'Could not load the reject reasons from TikTok.',
+        notAllowed: "TikTok won't allow a rejection right now: {{reason}}",
+        noReasons: 'TikTok offered no reject reasons for this request — reject it in TikTok Seller Center.',
+        reasonLabel: 'Reason (TikTok requires one)',
+        commentLabel: 'Note to TikTok (optional)',
+        warning: 'The order returns to fulfilment and the buyer is expected to receive it. This cannot be undone.',
+        cancel: 'Cancel',
+        confirm: 'Reject cancellation',
       },
       success: {
         approve: 'Cancellation approved.',

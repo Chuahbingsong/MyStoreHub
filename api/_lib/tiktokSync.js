@@ -1,4 +1,5 @@
-import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken } from './tiktok.js';
+import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken, loadShopCredentials } from './tiktok.js';
+import { reconcileTikTokCancellations } from './tiktokFulfil.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { acquireSyncLock, logSyncStart, logSyncComplete } from './shopeeSync.js';
 import { selectAllPaged, warnIfAtCap } from './supabaseSelect.js';
@@ -86,24 +87,8 @@ function warnIfUnknownStatus(rawStatus, orderId) {
 
 /* ------------------------------- Shop context ------------------------------- */
 
-/**
- * Loads the tiktok_shops row (shop_cipher) for a `stores` row of platform
- * 'tiktok'. Every TikTok API call needs shop_cipher alongside the access
- * token — TikTok rejects requests without it — so this runs first.
- */
-async function loadShopCredentials(store) {
-  const { data: shop, error } = await supabaseAdmin
-    .from('tiktok_shops')
-    .select('shop_id, shop_cipher')
-    .eq('shop_id', store.shop_id)
-    .maybeSingle();
-
-  if (error) throw new Error(`Failed to load tiktok_shops row: ${error.message}`);
-  if (!shop) throw new Error(`No tiktok_shops row found for shop_id ${store.shop_id}`);
-  if (!shop.shop_cipher) throw new Error(`tiktok_shops row for shop_id ${store.shop_id} has no shop_cipher`);
-
-  return shop;
-}
+// loadShopCredentials lives in tiktok.js (shared with tiktokFulfil.js, which
+// this module imports — keeping it here would make the two import each other).
 
 /**
  * Loads `stores` rows for connected TikTok shops — mirrors how Shopee's
@@ -125,6 +110,16 @@ export async function getTikTokStoresToSync({ userId, storeId } = {}) {
 
 /* ---------------------------------- Orders ---------------------------------- */
 
+// Searches by UPDATE time, not create time. A create-time window only ever saw
+// an order during its first `days` days, so anything still moving after that
+// (DELIVERED -> COMPLETED takes TikTok well over a week) was never read again:
+// on 2026-12-05 the DB held 47 TikTok orders stuck at DELIVERED that TikTok
+// had long since COMPLETED. An update-time window sees every order whose
+// state changed recently, however old it is.
+//
+// Returns { id, createTime } pairs: the caller decides which of these to
+// import (see selectOrdersToSync), since an update-time window also surfaces
+// old orders that were never in the DB.
 async function fetchOrderIdList(shopCipher, accessToken, { days, deadline }) {
   const timeTo = nowUnix();
   const timeFrom = timeTo - days * 24 * 60 * 60;
@@ -144,8 +139,8 @@ async function fetchOrderIdList(shopCipher, accessToken, { days, deadline }) {
     if (pageToken) queryParams.page_token = pageToken;
 
     const body = JSON.stringify({
-      create_time_ge: timeFrom,
-      create_time_lt: timeTo,
+      update_time_ge: timeFrom,
+      update_time_lt: timeTo,
     });
 
     const sign = generateSign(ORDER_SEARCH_PATH, queryParams, body);
@@ -168,14 +163,14 @@ async function fetchOrderIdList(shopCipher, accessToken, { days, deadline }) {
     }
 
     const orders = data.data?.orders ?? [];
-    orderIds.push(...orders.map((o) => o.id));
+    orderIds.push(...orders.map((o) => ({ id: o.id, createTime: o.create_time ?? null })));
 
     pageToken = data.data?.next_page_token ?? '';
     more = Boolean(pageToken);
   }
 
   console.log('[tiktok-sync] total order ids fetched:', orderIds.length, 'hasMore:', more);
-  return { orderIds, hasMore: more };
+  return { orderIds, timeFrom, hasMore: more };
 }
 
 async function fetchOrderDetails(shopCipher, accessToken, orderIdBatch) {
@@ -214,6 +209,20 @@ async function fetchOrderDetails(shopCipher, accessToken, orderIdBatch) {
   return orders;
 }
 
+// The buyer's city, for the masked-buyer line (same role as Lazada's
+// shipping.city). TikTok masks name/phone/street but not the administrative
+// levels: live MY orders carry district_info
+//   [L0 Country "Malaysia", L1 state "Johor", L2 district "Kluang"],
+// so the deepest level is the city and L1 the fallback. region_code ("MY")
+// was what this stored before — the same value on every order, so useless.
+// Unpaid/cancelled orders carry no address at all, hence null.
+export function tiktokCity(recipient) {
+  const levels = (recipient?.district_info ?? [])
+    .filter((d) => d?.address_name && d.address_level && d.address_level !== 'L0')
+    .sort((a, b) => String(b.address_level).localeCompare(String(a.address_level)));
+  return levels[0]?.address_name ?? null;
+}
+
 // Fields below are mapped defensively (?? chains across plausibly-named
 // fields) because, like KNOWN_TIKTOK_STATUSES, this was written from TikTok's
 // documentation without a live response to verify field names against.
@@ -233,15 +242,23 @@ function mapOrderToRow(storeId, tiktokOrder) {
     platform: 'tiktok',
     platform_order_id: String(tiktokOrder.id),
     order_status: rawStatus,
-    buyer_name: recipient.name ?? tiktokOrder.buyer_email ?? null,
+    // TikTok masks the recipient name ("S***h"); store only that. buyer_email
+    // is an anonymised chat relay address, not a name — no fallback to it.
+    buyer_name: recipient.name ?? null,
     shipping_address: recipient.full_address ?? null,
-    region: recipient.region_code ?? recipient.district_info?.[0]?.address_name ?? null,
+    region: tiktokCity(recipient),
     total_amount: payment.total_amount ?? null,
     currency: payment.currency ?? 'MYR',
     payment_method: tiktokOrder.payment_method_name ?? payment.payment_method ?? null,
     courier_name: tiktokOrder.shipping_provider_name ?? tiktokOrder.delivery_option_name ?? null,
     tracking_number: tiktokOrder.tracking_number ?? tiktokOrder.packages?.[0]?.tracking_number ?? null,
-    // Shopee-specific columns (package_number, buyer_cancel_reason, cancel_by,
+    // First package id: Scan matches on it, and fulfilment reads packages
+    // live anyway (an order can have several). Set on every row, never
+    // conditionally omitted: a batch upsert NULLs keys missing from any one
+    // row (supabase-js defaultToNull), so omission isn't "leave untouched"
+    // here. An order only lacks a package before payment.
+    package_number: tiktokOrder.packages?.[0]?.id ? String(tiktokOrder.packages[0].id) : null,
+    // Shopee-specific columns (buyer_cancel_reason, cancel_by,
     // cancel_reason, etc.) are intentionally omitted from this object rather
     // than set to null — omitting a key leaves it untouched on upsert-update,
     // same convention shopeeSync.js's mapOrderToRow uses for tracking_number.
@@ -268,13 +285,18 @@ function mapItemsToRows(orderId, tiktokOrder) {
   }));
 }
 
-// Orders already terminal (COMPLETED/CANCELLED, TikTok's own spelling) never
-// change on TikTok's side again, so skip the order-detail round-trip for them
-// — UNLESS
-// the order has zero order_items rows (self-healing against the same
-// order_items concurrency shape shopeeSync.js guards against).
-async function fetchTerminalOrderIds(storeId, platformOrderIds) {
-  if (platformOrderIds.length === 0) return new Set();
+// Which of the listed orders the DB already holds, and which of those are
+// terminal. Orders already terminal (COMPLETED/CANCELLED, TikTok's own
+// spelling) never change on TikTok's side again, so the order-detail
+// round-trip is skipped for them — UNLESS the order has zero order_items rows
+// (self-healing against the same order_items concurrency shape shopeeSync.js
+// guards against).
+//
+// `existing` is null when the lookup failed: the caller then imports only
+// orders created inside the window, the conservative choice (see
+// selectOrdersToSync).
+export async function classifyExistingOrders(storeId, platformOrderIds) {
+  if (platformOrderIds.length === 0) return { terminal: new Set(), existing: new Set() };
 
   const { data, error } = await supabaseAdmin
     .from('orders')
@@ -283,19 +305,52 @@ async function fetchTerminalOrderIds(storeId, platformOrderIds) {
     .in('platform_order_id', platformOrderIds);
 
   if (error) {
-    console.error('[tiktok-sync] failed to check existing statuses for terminal-skip, fetching all', error);
-    return new Set(); // fail open — skip nothing rather than risk skipping something live
+    console.error('[tiktok-sync] failed to check existing orders — terminal-skip off, importing only in-window orders this cycle', error);
+    return { terminal: new Set(), existing: null };
   }
 
   warnIfAtCap(`orders.tiktokTerminalSkip[${storeId}]`, data);
 
-  return new Set(
-    (data ?? [])
-      .filter(
-        (row) => TERMINAL_ORDER_STATUSES.has(row.order_status) && (row.order_items?.[0]?.count ?? 0) > 0
-      )
-      .map((row) => row.platform_order_id)
-  );
+  return {
+    existing: new Set((data ?? []).map((row) => row.platform_order_id)),
+    terminal: new Set(
+      (data ?? [])
+        .filter(
+          (row) => TERMINAL_ORDER_STATUSES.has(row.order_status) && (row.order_items?.[0]?.count ?? 0) > 0
+        )
+        .map((row) => row.platform_order_id)
+    ),
+  };
+}
+
+/**
+ * The update-time window (fetchOrderIdList) also surfaces OLD orders whose
+ * state changed recently — including ones created before this shop's history
+ * in the DB begins (prod's TikTok data starts 2026-09-16; a 90-day window on
+ * 2026-12-05 listed 31 such orders, created as far back as April). Importing
+ * those would silently rewrite past months' sales figures, so:
+ *   - an order already in the DB is always refreshed (that's the stale-status fix);
+ *   - an order NOT in the DB is imported only if it was CREATED inside the
+ *     window — exactly the import rule the create-time search had before.
+ */
+export function selectOrdersToSync(listed, { existing, terminal }, timeFrom) {
+  const toFetch = [];
+  let skippedTerminal = 0;
+  let skippedOld = 0;
+  for (const { id, createTime } of listed) {
+    const key = String(id);
+    if (terminal.has(key)) {
+      skippedTerminal += 1;
+      continue;
+    }
+    const known = existing?.has(key) ?? false;
+    if (!known && !(createTime != null && createTime >= timeFrom)) {
+      skippedOld += 1;
+      continue;
+    }
+    toFetch.push(id);
+  }
+  return { toFetch, skippedTerminal, skippedOld };
 }
 
 // Same guard as shopeeSync.js's existingItemCounts: paged (not a bare
@@ -438,6 +493,27 @@ async function writeOrderBatch(storeId, tiktokOrders) {
 }
 
 /**
+ * Buyer cancellation requests don't change a TikTok order's status, so they
+ * can't ride on the order upsert above: reconcileTikTokCancellations
+ * (tiktokFulfil.js) sets/clears orders.tiktok_cancel_* from Search
+ * Cancellations after every order sync. It runs even when the order window
+ * was empty, and after the order sync's own sync_logs row is closed, so the
+ * two outcomes are logged separately.
+ *
+ * A reconcile failure is already in sync_logs (tiktok_cancel_sync, 'error')
+ * and the console; it is returned, not thrown, so it can't undo an order sync
+ * that succeeded. Not deadline-gated: it is one or two search calls, and
+ * skipping it would leave a cancelled parcel looking packable.
+ */
+async function syncCancellations(store) {
+  try {
+    return { ok: true, ...(await reconcileTikTokCancellations(store)) };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+/**
  * Syncs a single TikTok shop's recent orders (and their line items) into
  * Supabase. `store` must be a `stores` row with platform 'tiktok' — its
  * store.shop_id links to the tiktok_shops row that holds shop_cipher, and
@@ -469,20 +545,24 @@ export async function syncTikTokShopOrders(store, options = {}) {
     const accessToken = await getValidTikTokToken(store.shop_id);
     console.log(`[tiktok-sync] [${store.id}] token+cipher ready at ${elapsed()}`);
 
-    const { orderIds, hasMore: listHasMore } = await fetchOrderIdList(shopCipher, accessToken, { days, deadline });
+    const { orderIds, timeFrom, hasMore: listHasMore } = await fetchOrderIdList(shopCipher, accessToken, {
+      days,
+      deadline,
+    });
     console.log(
-      `[tiktok-sync] [${store.id}] fetched ${orderIds.length} order id(s) (last ${days}d) at ${elapsed()}, listHasMore=${listHasMore}`
+      `[tiktok-sync] [${store.id}] fetched ${orderIds.length} order id(s) (updated in last ${days}d) at ${elapsed()}, listHasMore=${listHasMore}`
     );
 
     if (orderIds.length === 0) {
       await logSyncComplete(logId, 'success', 'No orders found in range');
-      return { storeId: store.id, orders: [], synced: 0, hasMore: listHasMore };
+      const cancelSync = await syncCancellations(store);
+      return { storeId: store.id, orders: [], synced: 0, hasMore: listHasMore, cancelSync };
     }
 
-    const terminalIds = await fetchTerminalOrderIds(store.id, orderIds.map(String));
-    const toFetch = orderIds.filter((id) => !terminalIds.has(String(id)));
+    const known = await classifyExistingOrders(store.id, orderIds.map((o) => String(o.id)));
+    const { toFetch, skippedTerminal, skippedOld } = selectOrdersToSync(orderIds, known, timeFrom);
     console.log(
-      `[tiktok-sync] [${store.id}] ${terminalIds.size} already terminal (skipped), ${toFetch.length} to fetch at ${elapsed()}`
+      `[tiktok-sync] [${store.id}] ${skippedTerminal} already terminal (skipped), ${skippedOld} older than the window and not in DB (skipped), ${toFetch.length} to fetch at ${elapsed()}`
     );
 
     const batches = chunk(toFetch, ORDER_DETAIL_BATCH_SIZE);
@@ -515,14 +595,15 @@ export async function syncTikTokShopOrders(store, options = {}) {
       .update({ last_synced_at: new Date().toISOString() })
       .eq('id', store.id);
 
-    const summary = `Synced ${savedOrders.length} orders (${terminalIds.size} already-terminal skipped)${hasMore ? ', more pending' : ''} in ${Date.now() - t0}ms`;
+    const summary = `Synced ${savedOrders.length} orders (${skippedTerminal} already-terminal skipped, ${skippedOld} pre-window not imported)${hasMore ? ', more pending' : ''} in ${Date.now() - t0}ms`;
     await logSyncComplete(logId, 'success', summary);
 
     console.log(
       `[tiktok-sync] [${store.id}] done: synced ${savedOrders.length} orders in ${elapsed()}, hasMore=${hasMore}`
     );
 
-    return { storeId: store.id, orders: savedOrders, synced: savedOrders.length, hasMore };
+    const cancelSync = await syncCancellations(store);
+    return { storeId: store.id, orders: savedOrders, synced: savedOrders.length, hasMore, cancelSync };
   } catch (err) {
     console.error(`[tiktok-sync] [${store.id}] failed:`, err);
     await logSyncComplete(logId, 'error', err.message);

@@ -10,14 +10,15 @@ import { withCors } from '../_lib/cors.js';
  * actually been saved (native) or handed to the browser's downloader (web) —
  * see deliverPdf()/confirmAwbPrinted() in src/lib/awb.js.
  *
- * Shared by Shopee and Lazada: all it does is flip awb_printed on orders the
- * caller owns, which is the same for both. Lazada has no function of its own
- * for it because the project is at the serverless-function cap.
+ * Shared by Shopee, Lazada and TikTok: all it does is flip awb_printed on
+ * orders the caller owns, which is the same for all three. Lazada and TikTok
+ * have no function of their own for it because the project is at the
+ * serverless-function cap.
  */
 
 // Platforms whose labels this app prints (see PRINTABLE_PLATFORMS in
 // src/lib/awb.js).
-const PRINTABLE_PLATFORMS = ['shopee', 'lazada'];
+const PRINTABLE_PLATFORMS = ['shopee', 'lazada', 'tiktok'];
 export default withCors(handler);
 
 async function handler(req, res) {
@@ -68,7 +69,7 @@ async function handler(req, res) {
   }
 
   if (!store) {
-    return res.status(404).json({ success: false, error: 'No matching Shopee or Lazada store found' });
+    return res.status(404).json({ success: false, error: 'No matching Shopee, Lazada or TikTok store found' });
   }
 
   if (store.user_id !== user.id) {

@@ -214,3 +214,22 @@ export async function getValidTikTokToken(shopId) {
 
   return shop.access_token;
 }
+
+/**
+ * Loads the tiktok_shops row (shop_cipher) for a `stores` row of platform
+ * 'tiktok'. Every TikTok API call needs shop_cipher alongside the access
+ * token — TikTok rejects requests without it — so this runs first.
+ */
+export async function loadShopCredentials(store) {
+  const { data: shop, error } = await supabaseAdmin
+    .from('tiktok_shops')
+    .select('shop_id, shop_cipher')
+    .eq('shop_id', store.shop_id)
+    .maybeSingle();
+
+  if (error) throw new Error(`Failed to load tiktok_shops row: ${error.message}`);
+  if (!shop) throw new Error(`No tiktok_shops row found for shop_id ${store.shop_id}`);
+  if (!shop.shop_cipher) throw new Error(`tiktok_shops row for shop_id ${store.shop_id} has no shop_cipher`);
+
+  return shop;
+}
