@@ -585,7 +585,7 @@ export default {
     // Placeholders only. The buyer's name and the product name are Shopee DATA
     // and render untouched; these fill in when the field is empty.
     unknownBuyer: 'Unknown Buyer',
-    buyerHiddenLazada: 'Buyer details hidden by Lazada — see AWB label',
+    buyerHidden: 'Buyer details hidden by {{platform}} — see AWB label',
     unnamedItem: 'Unnamed item',
     unknownStatus: 'Unknown',
     fields: {
@@ -734,7 +734,7 @@ export default {
       'Showing the {{count}} most recent orders only — older ones are not loaded, so counts and search below exclude them.',
     // Placeholders for empty Shopee fields; real values render untouched.
     unknownBuyer: 'Unknown Buyer',
-    buyerHiddenLazada: 'Buyer details hidden by Lazada — see AWB label',
+    buyerHidden: 'Buyer details hidden by {{platform}} — see AWB label',
     unnamedItem: 'Item',
     copyTracking: 'Copy tracking number',
     viewImage: 'View larger image',

@@ -242,7 +242,9 @@ function mapOrderToRow(storeId, tiktokOrder) {
     platform: 'tiktok',
     platform_order_id: String(tiktokOrder.id),
     order_status: rawStatus,
-    buyer_name: recipient.name ?? tiktokOrder.buyer_email ?? null,
+    // TikTok masks the recipient name ("S***h"); store only that. buyer_email
+    // is an anonymised chat relay address, not a name — no fallback to it.
+    buyer_name: recipient.name ?? null,
     shipping_address: recipient.full_address ?? null,
     region: tiktokCity(recipient),
     total_amount: payment.total_amount ?? null,

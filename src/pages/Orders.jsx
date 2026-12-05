@@ -53,7 +53,7 @@ import {
 } from '@/lib/awbPrintPrompt'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 import { useDateTime } from '@/lib/i18n/datetime'
-import { PLATFORM_LABELS, platformDisplayName } from '@/lib/orderDisplay'
+import { BUYER_MASKED_PLATFORMS, PLATFORM_LABELS, platformDisplayName } from '@/lib/orderDisplay'
 import { STATUS, statusKeyFor, isNewOrderStatusKey } from '@/lib/orderStatus'
 
 const AUTO_SYNC_INTERVAL_MS = 60_000
@@ -508,9 +508,9 @@ async function postOrderAction(session, order, action, extra = {}) {
 }
 
 
-// Buyer line on the card and the detail sheet. For Lazada, whose API masks the
-// buyer, it folds the city in ("A**b · Banting") because the phone and
-// address lines below are replaced by the hidden-by-Lazada note.
+// Buyer line on the card and the detail sheet. For Lazada and TikTok, whose
+// APIs mask the buyer, it folds the city in ("A**b · Banting") because the
+// phone and address lines below are replaced by the hidden-by-platform note.
 function buyerHeadline(t, order) {
   const name = order.buyer ?? t('orders.unknownBuyer')
   if (!order.buyerHidden || !order.region || order.region === '-') return name
@@ -570,10 +570,10 @@ function mapSupabaseOrder(row, storeNames) {
     platform_order_id: row.platform_order_id,
     platform,
     buyer: row.buyer_name || null,
-    // Lazada masks every buyer field its API returns (see lazadaSync.js's
-    // mapOrderToRow); the label it renders is the only place the full
-    // details exist. Platform-level, not inferred from the name's asterisks.
-    buyerHidden: row.platform === 'lazada',
+    // Lazada and TikTok mask every buyer field their APIs return (see
+    // BUYER_MASKED_PLATFORMS); the AWB label is the only place the full
+    // details exist.
+    buyerHidden: BUYER_MASKED_PLATFORMS.has(row.platform),
     phone: row.buyer_phone || '-',
     address: row.shipping_address || '-',
     region: row.region || '-',
@@ -1223,7 +1223,9 @@ function OrderCard({
             {buyerHeadline(t, order)}
           </p>
           {order.buyerHidden ? (
-            <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+            <p className="mt-0.5 text-xs text-[#6B7280]">
+              {t('orders.buyerHidden', { platform: platformDisplayName(t, order.platform) })}
+            </p>
           ) : (
             <>
               <p className="mt-0.5 text-xs text-[#6B7280]">{order.phone}</p>
@@ -2646,7 +2648,9 @@ export default function Orders() {
                     {buyerHeadline(t, selectedOrder)}
                   </p>
                   {selectedOrder.buyerHidden ? (
-                    <p className="mt-0.5 text-xs text-[#6B7280]">{t('orders.buyerHiddenLazada')}</p>
+                    <p className="mt-0.5 text-xs text-[#6B7280]">
+                      {t('orders.buyerHidden', { platform: platformDisplayName(t, selectedOrder.platform) })}
+                    </p>
                   ) : (
                     <>
                       <p className="mt-0.5 text-xs text-[#6B7280]">{selectedOrder.phone}</p>

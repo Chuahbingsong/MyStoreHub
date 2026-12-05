@@ -14,6 +14,7 @@ import { isMultiQty, MULTI_QTY_LINE_CLS, VARIANT_CLS } from '@/lib/multiQty'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 import { useDateTime } from '@/lib/i18n/datetime'
 import { statusKeyFor } from '@/lib/orderStatus'
+import { BUYER_MASKED_PLATFORMS, platformLabel } from '@/lib/orderDisplay'
 
 const SCANNER_ELEMENT_ID = 'scan-reader'
 
@@ -454,12 +455,14 @@ export default function Scan() {
                   </p>
                   <p className="truncate text-lg font-bold text-[#1F2937]">
                     {result.buyer_name || t('scan.unknownBuyer')}
-                    {/* Lazada masks the buyer (lazadaSync.js mapOrderToRow):
-                        the city is the only clean detail it gives. */}
-                    {result.platform === 'lazada' && result.region ? ` · ${result.region}` : ''}
+                    {/* Lazada and TikTok mask the buyer (BUYER_MASKED_PLATFORMS):
+                        the city is the only clean detail they give. */}
+                    {BUYER_MASKED_PLATFORMS.has(result.platform) && result.region ? ` · ${result.region}` : ''}
                   </p>
-                  {result.platform === 'lazada' && (
-                    <p className="text-xs text-[#6B7280]">{t('scan.buyerHiddenLazada')}</p>
+                  {BUYER_MASKED_PLATFORMS.has(result.platform) && (
+                    <p className="text-xs text-[#6B7280]">
+                      {t('scan.buyerHidden', { platform: platformLabel(result.platform) })}
+                    </p>
                   )}
                 </div>
                 {/* An unmapped status keeps showing Shopee's raw string rather
