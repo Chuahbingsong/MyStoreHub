@@ -411,6 +411,8 @@ function awbFilename(orderSnList) {
 const LAZADA_ACTIONS = {
   ship: 'pack',
   rts: 'rts',
+  accept_buyer_cancel: 'buyer-cancel',
+  reject_buyer_cancel: 'buyer-cancel',
 }
 
 async function postLazadaAction(session, order, action) {
@@ -425,7 +427,14 @@ async function postLazadaAction(session, order, action) {
       Authorization: `Bearer ${session.access_token}`,
       'Content-Type': 'application/json',
     },
-    body: JSON.stringify({ store_id: order.store_id, order_sn: order.platform_order_id }),
+    body: JSON.stringify({
+      store_id: order.store_id,
+      order_sn: order.platform_order_id,
+      // Only read by ?action=buyer-cancel.
+      ...(lazadaAction === 'buyer-cancel'
+        ? { decision: action === 'accept_buyer_cancel' ? 'accept' : 'reject' }
+        : {}),
+    }),
   })
   const data = await res.json().catch(() => ({}))
 
@@ -482,6 +491,7 @@ function mapSupabaseOrder(row, storeNames) {
   // ignored for every other platform and status.
   const mappedStatusKey = statusKeyFor(row.platform, row.order_status, {
     shippedAt: row.shipped_at,
+    lazadaCancelState: row.lazada_cancel_state,
   })
 
   // Never let an unrecognized status make the order vanish: fall back to the
@@ -563,6 +573,10 @@ function mapSupabaseOrder(row, storeNames) {
     buyerCancelReason: row.buyer_cancel_reason || undefined,
     cancelReason: row.cancel_reason || undefined,
     cancelBy: row.cancel_by || undefined,
+    // Lazada only: 'awaiting_seller' (Approve/Reject due) or 'accepted_pending'
+    // (approved, Lazada finishing it), and when Lazada auto-cancels.
+    lazadaCancelState: row.lazada_cancel_state || undefined,
+    cancelDeadline: row.lazada_cancel_deadline || null,
     // Buyer's own checkout note. Auto-pack skips any order with one (see
     // api/_lib/autoPack.js) — surfaced prominently here since it's the reason
     // a human needs to pack the order instead.
@@ -627,8 +641,36 @@ function ItemThumb({ image, alt, tint, className, onPreview, previewLabel }) {
 // sets differ: no seller-initiated Cancel at all (Lazada counts it against the
 // shop's rating), and Pack is gated on the raw Lazada status the pack API
 // accepts rather than on the tab.
-function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onReadyToShip }) {
+function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onReadyToShip, onBuyerCancel }) {
   const tab = getOrderTab(order)
+
+  // Same neutral, identical styling as Shopee's Approve/Reject (see
+  // renderActions) so neither reads as the default. Only while Lazada is
+  // waiting on the seller: once approved ('accepted_pending') there is
+  // nothing left to decide, so the card shows no buttons.
+  if (tab === 'cancelRequests') {
+    if (order.lazadaCancelState !== 'awaiting_seller') return null
+    const decisionButton = (decision, labelText) => (
+      <Button
+        size="sm"
+        variant="outline"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onBuyerCancel?.(order, decision)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'border-[#E8E6E1] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : null} {labelText}
+      </Button>
+    )
+    return (
+      <>
+        {decisionButton('accept', t('orders.actions.approve'))}
+        {decisionButton('reject', t('orders.actions.reject'))}
+      </>
+    )
+  }
 
   // Same endpoint shape as Shopee's (printAwbPath picks api/lazada.js), so the
   // Orders page's print handlers are shared. A label exists from `packed` on.
@@ -706,6 +748,7 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
       onPrintAWB,
       printing: printingId === order.id,
       onReadyToShip,
+      onBuyerCancel,
     })
   }
 
@@ -982,6 +1025,18 @@ function OrderCard({
     order.statusKey === STATUS.UNPAID && (
       <span key="unpaid" className={cn(BADGE_CLS, 'bg-gray-200 text-gray-600')}>
         {t('orders.flags.waitingForPayment')}
+      </span>
+    ),
+    // Lazada auto-cancels an unanswered request at cancel_trigger_time — the
+    // seller needs to see that deadline next to Approve/Reject.
+    order.lazadaCancelState === 'awaiting_seller' && order.cancelDeadline && (
+      <span key="cancel-deadline" className={cn(BADGE_CLS, 'bg-red-500/15 text-red-700')}>
+        {t('orders.flags.autoCancelsAt', { date: formatDateTime(order.cancelDeadline) })}
+      </span>
+    ),
+    order.lazadaCancelState === 'accepted_pending' && (
+      <span key="cancel-accepted" className={cn(BADGE_CLS, 'bg-gray-200 text-gray-600')}>
+        {t('orders.flags.cancelAcceptedPending')}
       </span>
     ),
     order.awbPrinted && (

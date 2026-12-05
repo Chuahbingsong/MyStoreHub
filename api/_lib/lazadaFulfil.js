@@ -1,7 +1,7 @@
 import { PDFDocument } from 'pdf-lib';
 import { LAZADA_APP_KEY, generateSign, getValidLazadaToken } from './lazada.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
-import { COUNTRY_GATEWAYS, loadShopCredentials, collapseStatuses } from './lazadaSync.js';
+import { COUNTRY_GATEWAYS, loadShopCredentials, collapseStatuses, lazadaCancelFields } from './lazadaSync.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
 
 // Lazada fulfilment writes (pack, ready-to-ship, buyer-cancel decisions) and
@@ -168,6 +168,15 @@ export function collapseItemStatus(items, orderId) {
   return collapseStatuses(statuses, orderId);
 }
 
+// True while a buyer's cancellation is open on Lazada's side — either waiting
+// for the seller (need_cancel_confirm) or approved and still being processed
+// (is_cancel_pending). No fulfilment write should touch the order then.
+export function hasOpenCancellation(items) {
+  return items.some(
+    (i) => i.need_cancel_confirm === true || i.is_cancel_pending === true || i.is_cancel_pending === 'true'
+  );
+}
+
 // The packages an order's items currently sit in, in first-seen order.
 export function packageIdsOf(items) {
   return [...new Set(items.map((i) => i.package_id).filter(Boolean))];
@@ -205,6 +214,8 @@ function rowPatchFromItems(items, orderId) {
     tracking_number: first.tracking_code || null,
     package_number: first.package_id || null,
     courier_name: first.shipment_provider || null,
+    // Same cancellation columns the sync writes, from the same read.
+    ...lazadaCancelFields({ order_id: orderId }, items),
     synced_at: new Date().toISOString(),
   };
 }
@@ -270,10 +281,10 @@ export async function packLazadaOrder(store, orderSn) {
     if (!before || before.length === 0) {
       throw new LazadaStepError('pre_pack_read', `Lazada returned no items for order ${orderSn}`);
     }
-    if (before.some((i) => i.need_cancel_confirm === true)) {
+    if (hasOpenCancellation(before)) {
       throw new LazadaStepError(
         'pre_pack_read',
-        'The buyer has asked to cancel this order — approve or reject the request before packing.'
+        'The buyer has asked to cancel this order — answer the request (or wait for Lazada to finish the cancellation) before packing.'
       );
     }
 
@@ -497,8 +508,8 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
         skipped.push({ order_sn: sn, reason: 'Lazada returned no items for this order' });
         continue;
       }
-      if (items.some((i) => i.need_cancel_confirm === true)) {
-        skipped.push({ order_sn: sn, reason: 'Buyer has asked to cancel — answer the request first' });
+      if (hasOpenCancellation(items)) {
+        skipped.push({ order_sn: sn, reason: 'Buyer cancellation is open on this order — not printing a label' });
         continue;
       }
       const packages = packageIdsOf(items.filter((i) => LABEL_ITEM_STATUSES.has(i.status)));
@@ -601,10 +612,10 @@ export async function readyToShipLazadaOrder(store, orderSn) {
     if (!before || before.length === 0) {
       throw new LazadaStepError('pre_rts_read', `Lazada returned no items for order ${orderSn}`);
     }
-    if (before.some((i) => i.need_cancel_confirm === true)) {
+    if (hasOpenCancellation(before)) {
       throw new LazadaStepError(
         'pre_rts_read',
-        'The buyer has asked to cancel this order — approve or reject the request first.'
+        'The buyer has asked to cancel this order — answer the request (or wait for Lazada to finish the cancellation) first.'
       );
     }
 
@@ -676,6 +687,132 @@ export async function readyToShipLazadaOrder(store, orderSn) {
   } catch (err) {
     console.error(`[lazada-fulfil] ready-to-ship ${orderSn} failed:`, err.message);
     await logSyncComplete(logId, 'error', `Ready to Ship ${orderSn} failed at ${err.step ?? 'unknown'}: ${err.message}`);
+    throw err;
+  }
+}
+
+/* --------------------------- Buyer cancellation --------------------------- */
+
+/**
+ * Approves or rejects a buyer's cancellation request
+ * (/order/reverse/cancel/seller/decide), then reads the order back.
+ *
+ * The decide API is in Lazada's Return & Refund family. It has no
+ * result.success wrapper: its spec returns `data: null` with the top-level
+ * code. So the top-level code is the only write signal, and the read-back is
+ * what proves anything happened:
+ *   accept -> the request is gone (need_cancel_confirm false) and the items are
+ *             canceled or is_cancel_pending (Lazada finishing it)
+ *   reject -> the request is gone and nothing is canceled
+ *
+ * If the request had already gone away before the call (buyer withdrew, or
+ * Lazada auto-cancelled at cancel_trigger_time), that is reported as
+ * alreadyResolved with the order's real state — same as Shopee's flow.
+ *
+ * reason_code is optional in the spec and is not sent. If Lazada turns out to
+ * require it for a reject, the failure surfaces with Lazada's own message.
+ *
+ * Returns { orderStatus, cancelState, alreadyResolved }.
+ */
+export async function decideLazadaBuyerCancel(store, orderSn, decision) {
+  if (decision !== 'accept' && decision !== 'reject') {
+    throw new LazadaStepError('validate', `decision must be accept or reject, got ${decision}`);
+  }
+  const agree = decision === 'accept';
+  const logId = await logSyncStart(store.id, 'lazada_buyer_cancellation');
+
+  try {
+    const ctx = await getLazadaContext(store);
+
+    const before = (await fetchItemsLive(ctx, [orderSn], 'pre_decide_read')).get(String(orderSn));
+    if (!before || before.length === 0) {
+      throw new LazadaStepError('pre_decide_read', `Lazada returned no items for order ${orderSn}`);
+    }
+
+    const awaiting = before.filter((i) => i.need_cancel_confirm === true);
+    if (awaiting.length === 0) {
+      // Nothing to decide any more. Record the real state and say so.
+      const patch = rowPatchFromItems(before, orderSn);
+      await updateOrderRow(store.id, orderSn, patch, 'save_order');
+      const summary = `${decision} ${orderSn}: no open request on Lazada (already resolved) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}`;
+      await logSyncComplete(logId, 'success', summary);
+      return { orderStatus: patch.order_status, cancelState: patch.lazada_cancel_state, alreadyResolved: true };
+    }
+
+    const reverseOrderIds = [...new Set(awaiting.map((i) => i.reverse_order_id).filter(Boolean).map(String))];
+    if (reverseOrderIds.length === 0) {
+      throw new LazadaStepError(
+        'pre_decide_read',
+        'Lazada flags a cancellation request on this order but gives no reverse_order_id to answer it with — decide it in Seller Center.',
+        { items: before }
+      );
+    }
+
+    // One decide per reverse order. As with pack, a thrown write is kept and
+    // the read-back decides.
+    const decideErrors = [];
+    for (const reverseOrderId of reverseOrderIds) {
+      try {
+        await lazadaCall(
+          ctx,
+          '/order/reverse/cancel/seller/decide',
+          { reverse_order_id: reverseOrderId, agree_cancel: agree ? 'true' : 'false' },
+          { step: 'decide_buyer_cancel' }
+        );
+      } catch (err) {
+        if (!(err instanceof LazadaStepError)) throw err;
+        decideErrors.push(err);
+      }
+    }
+
+    const after = (await fetchItemsLive(ctx, [orderSn], 'post_decide_read')).get(String(orderSn));
+    if (!after || after.length === 0) {
+      throw new LazadaStepError(
+        'post_decide_read',
+        `Could not read order ${orderSn} back from Lazada after the decision — check Seller Center.${decideErrors.length ? ` Decide call said: ${decideErrors.map((e) => e.message).join('; ')}` : ''}`,
+        decideErrors[0]?.lazadaResponse ?? null
+      );
+    }
+
+    // Judged on the items that HAD the request: a buyer can cancel part of
+    // a multi-item order, and the other items legitimately stay live.
+    const requestedIds = new Set(awaiting.map((i) => String(i.order_item_id)));
+    const requestedAfter = after.filter((i) => requestedIds.has(String(i.order_item_id)));
+    const isCancelling = (i) => i.status === 'canceled' || i.is_cancel_pending === true || i.is_cancel_pending === 'true';
+
+    const stillAwaiting = after.some((i) => i.need_cancel_confirm === true);
+    const applied =
+      !stillAwaiting &&
+      requestedAfter.length === requestedIds.size &&
+      (agree ? requestedAfter.every(isCancelling) : !requestedAfter.some(isCancelling));
+    if (!applied) {
+      const reason = decideErrors.length
+        ? decideErrors.map((e) => e.message).join('; ')
+        : stillAwaiting
+          ? 'Lazada still shows the request as waiting for you.'
+          : `Read-back does not match the ${decision}: item statuses ${[...new Set(after.map((i) => i.status))].join(', ')}.`;
+      // Save the real state, even though the decision failed.
+      await updateOrderRow(store.id, orderSn, rowPatchFromItems(after, orderSn), 'save_order').catch((e) =>
+        console.error('[lazada-fulfil] could not save read-back after failed decision', e.message)
+      );
+      throw new LazadaStepError(
+        decideErrors[0]?.step ?? 'post_decide_read',
+        reason,
+        decideErrors[0]?.lazadaResponse ?? { read_back: after }
+      );
+    }
+
+    const patch = rowPatchFromItems(after, orderSn);
+    await updateOrderRow(store.id, orderSn, patch, 'save_order');
+
+    const summary = `${decision} ${orderSn} (reverse ${reverseOrderIds.join(',')}) -> ${patch.order_status}, cancel_state=${patch.lazada_cancel_state}${decideErrors.length ? ` (decide call reported "${decideErrors.map((e) => e.message).join('; ')}" but read-back confirms)` : ''}`;
+    await logSyncComplete(logId, 'success', summary);
+    console.log('[lazada-fulfil]', summary);
+
+    return { orderStatus: patch.order_status, cancelState: patch.lazada_cancel_state, alreadyResolved: false };
+  } catch (err) {
+    console.error(`[lazada-fulfil] buyer-cancel ${decision} ${orderSn} failed:`, err.message);
+    await logSyncComplete(logId, 'error', `${decision} ${orderSn} failed at ${err.step ?? 'unknown'}: ${err.message}`);
     throw err;
   }
 }

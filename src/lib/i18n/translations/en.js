@@ -826,6 +826,8 @@ export default {
     },
     flags: {
       waitingForPayment: 'Waiting for payment',
+      autoCancelsAt: 'Auto-cancels {{date}}',
+      cancelAcceptedPending: 'Approved — Lazada finishing cancellation',
       printed: 'Printed',
       printedAt: 'Printed {{date}}',
       autoPackFailed: 'Auto-pack failed — needs manual Pack',

@@ -767,6 +767,8 @@ export default {
     },
     flags: {
       waitingForPayment: '等待付款',
+      autoCancelsAt: '{{date}} 自动取消',
+      cancelAcceptedPending: '已同意 —— Lazada 正在完成取消',
       printed: '已打印',
       printedAt: '打印于 {{date}}',
       autoPackFailed: '自动打包失败 —— 需手动打包',

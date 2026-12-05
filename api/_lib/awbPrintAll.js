@@ -149,6 +149,8 @@ export async function printAllUnprinted(user) {
     .in('store_id', storeIds)
     .eq('platform', 'lazada')
     .in('order_status', LAZADA_UNPRINTED_STATUSES)
+    // Open buyer cancellation -> Cancel Requests, not printable.
+    .is('lazada_cancel_state', null)
     .or('awb_printed.is.null,awb_printed.eq.false')
     .not('platform_order_id', 'is', null);
 

@@ -328,6 +328,7 @@ export default function Scan() {
   const resultStatusKey = result
     ? statusKeyFor(result.stores?.platform ?? result.platform, result.order_status, {
         shippedAt: result.shipped_at,
+        lazadaCancelState: result.lazada_cancel_state,
       })
     : null
   // paid_at is null on a meaningful share of Shopee orders (see autoPack.js's

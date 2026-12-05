@@ -608,11 +608,61 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     // package_number lookup finds Lazada parcels too. Same single-value
     // limitation as tracking_number above for a multi-package order.
     package_number: firstItem.package_id || null,
+    ...lazadaCancelFields(lazadaOrder, items),
     // CONFIRMED: created_at arrives as "2026-08-08 14:16:45 +0800", which
     // new Date() parses correctly.
     order_created_at: lazadaOrder.created_at ? new Date(lazadaOrder.created_at).toISOString() : null,
     synced_at: new Date().toISOString(),
   };
+}
+
+// Lazada's cancel_trigger_time is documented only as a Number. Milliseconds
+// vs seconds is told apart by magnitude (any ms epoch today is > 1e12).
+function epochToIso(value) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) return null;
+  return new Date(n > 1e12 ? n : n * 1000).toISOString();
+}
+
+/**
+ * The buyer-cancellation columns (supabase/lazada_buyer_cancel_migration.sql).
+ *
+ * Lazada leaves the item status alone while a buyer's request is open, so the
+ * request lives in flags instead: need_cancel_confirm (seller must decide)
+ * and is_cancel_pending (seller agreed, Lazada finishing). Both appear per
+ * item and per order; either level counts. orders/get documents
+ * is_cancel_pending as a String, hence the === 'true' check too.
+ *
+ * Always returns the same four keys for every order. That's required, not
+ * tidy: a batched supabase-js upsert takes the union of keys across rows and
+ * NULLs any a row lacks, so a conditional key would wipe it on its
+ * neighbours. buyer_cancel_reason is the open request's reason, else the
+ * reason on a buyer-initiated cancellation (cancel_return_initiator
+ * 'buyer-cancel', e.g. "Delivery time is too long", seen live), else null.
+ */
+export function lazadaCancelFields(lazadaOrder, items) {
+  const isTrue = (v) => v === true || v === 'true';
+  const awaitingItem = items.find((i) => isTrue(i.need_cancel_confirm));
+  const awaiting = Boolean(awaitingItem) || isTrue(lazadaOrder.need_cancel_confirm);
+  const accepted = items.some((i) => isTrue(i.is_cancel_pending)) || isTrue(lazadaOrder.is_cancel_pending);
+
+  const flagged = awaitingItem ?? items.find((i) => i.reverse_order_id) ?? {};
+  const buyerCancelItem = items.find((i) => i.cancel_return_initiator === 'buyer-cancel' && i.reason);
+  const fields = {
+    lazada_cancel_state: awaiting ? 'awaiting_seller' : accepted ? 'accepted_pending' : null,
+    lazada_cancel_deadline: awaiting || accepted ? epochToIso(flagged.cancel_trigger_time) : null,
+    lazada_reverse_order_id:
+      (awaiting || accepted) && flagged.reverse_order_id ? String(flagged.reverse_order_id) : null,
+    buyer_cancel_reason: awaitingItem?.reason || buyerCancelItem?.reason || null,
+  };
+
+  if (awaiting) {
+    console.log(
+      `[lazada-sync] order ${lazadaOrder.order_id} has a buyer cancellation awaiting the seller — reverse_order_id=${flagged.reverse_order_id ?? 'none'}, raw cancel_trigger_time=${JSON.stringify(flagged.cancel_trigger_time)} -> ${fields.lazada_cancel_deadline}`
+    );
+  }
+
+  return fields;
 }
 
 /**
