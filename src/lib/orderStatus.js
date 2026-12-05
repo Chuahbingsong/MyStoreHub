@@ -153,6 +153,9 @@ export const TIKTOK_STATUS_MAP = {
 export const LAZADA_STATUS_MAP = {
   unpaid: STATUS.UNPAID,
   pending: STATUS.TO_PACK,
+  // Package recreated via /order/package/repack — packable again, exactly
+  // like pending (see STATUS_PROGRESS_RANK in api/_lib/lazadaSync.js).
+  repacked: STATUS.TO_PACK,
   // 'Completed', NOT 'To Pack' — do not "fix" this back without new evidence.
   //
   // `confirmed` is an order/payment-level state, not a fulfilment state. It is

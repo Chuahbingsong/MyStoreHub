@@ -402,7 +402,48 @@ function awbFilename(orderSnList) {
     : `AWB-${orderSnList.length}-orders.pdf`
 }
 
+// Lazada's fulfilment actions all live on api/lazada.js (?action=...), the
+// project being at the serverless-function cap. 'ship' is the Pack button's
+// action name on Shopee and means the same thing here: pack the order.
+// Seller-initiated cancel is deliberately absent — Lazada counts it against
+// the shop's rating, so this app only handles buyer cancellations there.
+const LAZADA_ACTIONS = {
+  ship: 'pack',
+}
+
+async function postLazadaAction(session, order, action) {
+  const lazadaAction = LAZADA_ACTIONS[action]
+  if (!lazadaAction) {
+    return { ok: false, error: `“${action}” is not available for Lazada orders in this app.`, data: {} }
+  }
+
+  const res = await fetch(apiUrl(`/api/lazada?action=${lazadaAction}`), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ store_id: order.store_id, order_sn: order.platform_order_id }),
+  })
+  const data = await res.json().catch(() => ({}))
+
+  if (!res.ok || !data.success) {
+    console.log(
+      `[lazada-action] ${lazadaAction} ${order.platform_order_id} failed at step "${data.step ?? 'unknown'}"`,
+      '\nerror:',
+      data.error,
+      '\nfull response:',
+      JSON.stringify(data, null, 2)
+    )
+  }
+
+  return { ok: res.ok && data.success, error: data.error, data }
+}
+
 async function postOrderAction(session, order, action) {
+  // order.platform is the display label (PLATFORM_LABELS), not the raw slug.
+  if (order.platform === 'Lazada') return postLazadaAction(session, order, action)
+
   const res = await fetch(apiUrl('/api/shopee/order-action'), {
     method: 'POST',
     headers: {
@@ -580,11 +621,44 @@ function ItemThumb({ image, alt, tint, className, onPreview, previewLabel }) {
 // `t` is threaded in rather than read from a hook: this is a plain function,
 // not a component, and it is also called in a boolean position (`renderActions(...) &&`)
 // where a hook would be illegal.
+// Lazada's buttons. Kept apart from the Shopee branches below because the
+// sets differ: no seller-initiated Cancel at all (Lazada counts it against the
+// shop's rating), and Pack is gated on the raw Lazada status the pack API
+// accepts rather than on the tab.
+function renderLazadaActions(t, order, { grow, acting, onPack }) {
+  const tab = getOrderTab(order)
+
+  if (tab === 'new' && order.statusKey === STATUS.TO_PACK) {
+    return (
+      <Button
+        size="sm"
+        disabled={acting}
+        onClick={(e) => {
+          e.stopPropagation()
+          onPack?.(order)
+        }}
+        className={cn(ACTION_BTN_CLS, grow, 'bg-[#2563EB] text-white hover:bg-[#2563EB]/90')}
+      >
+        {acting ? <Loader2 className="animate-spin" /> : <Package />} {t('orders.actions.pack')}
+      </Button>
+    )
+  }
+
+  return null
+}
+
 function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, onPack, onCancel, onBuyerCancel, actingId } = {}) {
-  // TikTok and Lazada orders are read-only for now: Pack/Cancel/Approve/
-  // Reject all go through postOrderAction -> POST /api/shopee/order-action,
-  // and Print AWB goes through /api/shopee/print-awb — both Shopee-only
-  // endpoints that don't know about TikTok/Lazada shops or tokens at all.
+  if (order.platform === 'Lazada') {
+    return renderLazadaActions(t, order, {
+      grow: fullWidth ? 'flex-1' : '',
+      acting: actingId === order.id,
+      onPack,
+    })
+  }
+
+  // TikTok orders are read-only for now: Pack/Cancel/Approve/Reject all go
+  // through postOrderAction, which only knows Shopee and Lazada, and Print
+  // AWB has no TikTok endpoint.
   //
   // Website orders have no actions for a DIFFERENT reason, and it is not a
   // missing integration: catsplaytoy.com parcels are packed and labelled by
@@ -594,9 +668,9 @@ function renderActions(t, order, { fullWidth = false, onPrintAWB, printingId, on
   // Status changes arrive from the site's own webhook instead.
   //
   // order.platform is the display label set in mapSupabaseOrder
-  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Lazada'/'Website',
-  // not the raw 'tiktok'/'lazada'/'website' platform column values.
-  if (order.platform === 'TikTok' || order.platform === 'Lazada' || order.platform === 'Website') {
+  // (PLATFORM_LABELS), so this compares against 'TikTok'/'Website', not the
+  // raw 'tiktok'/'website' platform column values.
+  if (order.platform === 'TikTok' || order.platform === 'Website') {
     return null
   }
 
@@ -1622,13 +1696,20 @@ export default function Orders() {
         return
       }
 
-      const { ok, error } = await postOrderAction(session, order, 'ship')
+      const { ok, error, data } = await postOrderAction(session, order, 'ship')
       if (!ok) {
         toast.error(error || t('orders.pack.error'))
         return
       }
 
-      toast.success(t('orders.pack.success'))
+      // Lazada's success is the server's read-back, which carries the
+      // tracking number Lazada allocated — show it so the seller can match
+      // the parcel.
+      toast.success(
+        order.platform === 'Lazada'
+          ? t('orders.pack.successLazada', { tracking: data?.trackingNumber ?? '—' })
+          : t('orders.pack.success')
+      )
       await refetchOrders()
     } catch (err) {
       console.error('[pack-order] request failed', err)

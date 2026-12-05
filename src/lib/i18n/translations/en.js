@@ -887,6 +887,7 @@ export default {
       realOrdersOnly: 'Pack works with real connected orders only.',
       error: 'Failed to arrange shipment.',
       success: 'Shipment arranged — Shopee notified',
+      successLazada: 'Packed on Lazada — tracking {{tracking}}',
     },
     ship: {
       realOrdersOnly: 'Ship works with real connected orders only.',

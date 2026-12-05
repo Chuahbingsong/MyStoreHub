@@ -825,6 +825,7 @@ export default {
       realOrdersOnly: '打包仅适用于已连接的真实订单。',
       error: '安排发货失败。',
       success: '已安排发货 —— 已通知 Shopee',
+      successLazada: '已在 Lazada 打包 —— 运单号 {{tracking}}',
     },
     ship: {
       realOrdersOnly: '发货仅适用于已连接的真实订单。',

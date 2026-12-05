@@ -12,6 +12,7 @@ import {
 import { supabaseAdmin } from './_lib/supabaseAdmin.js';
 import { withCors } from './_lib/cors.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from './_lib/lazadaSync.js';
+import { LazadaStepError, packLazadaOrder } from './_lib/lazadaFulfil.js';
 
 // Combines what would otherwise be api/lazada/auth.js and
 // api/lazada/callback.js into one Vercel function (dispatched on ?action=),
@@ -20,6 +21,7 @@ import { syncLazadaShopOrders, getLazadaStoresToSync, SYNC_TIME_BUDGET_MS } from
 // ?action=sync exposes lazadaSync.js's order sync the same way api/tiktok.js
 // does — the sync logic itself lives in _lib, this function only dispatches.
 // ?action=status reports token health for the reconnect banner.
+// ?action=pack is order fulfilment; the logic lives in _lib/lazadaFulfil.js.
 export const config = { maxDuration: 60 };
 
 export default withCors(handler);
@@ -31,10 +33,102 @@ function handler(req, res) {
   if (action === 'callback') return handleCallback(req, res);
   if (action === 'sync') return handleSync(req, res);
   if (action === 'status') return handleStatus(req, res);
+  if (action === 'pack') return handlePack(req, res);
 
-  return res
-    .status(400)
-    .json({ error: 'Unknown or missing action. Use ?action=auth, ?action=callback, ?action=sync or ?action=status' });
+  return res.status(400).json({
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, status or pack',
+  });
+}
+
+/* ------------------------------ Fulfilment ------------------------------ */
+
+/**
+ * Shared front half of every fulfilment action: POST only, a verified
+ * Supabase session, and a store_id that is a Lazada store owned by that user.
+ * Writes the error response itself and returns null on any failure.
+ */
+async function authorizeLazadaStore(req, res, label) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    res.status(405).json({ success: false, error: 'Method not allowed' });
+    return null;
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) {
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error(`[lazada/${label}] auth verification failed`, authError);
+    res.status(401).json({ success: false, error: 'Unauthorized' });
+    return null;
+  }
+
+  const { store_id } = req.body ?? {};
+  if (!store_id) {
+    res.status(400).json({ success: false, error: 'store_id is required' });
+    return null;
+  }
+
+  const { data: store, error: storeError } = await supabaseAdmin
+    .from('stores')
+    .select('*')
+    .eq('id', store_id)
+    .eq('platform', 'lazada')
+    .maybeSingle();
+
+  if (storeError) {
+    console.error(`[lazada/${label}] failed to load store`, storeError);
+    res.status(500).json({ success: false, error: 'Failed to load store from Supabase' });
+    return null;
+  }
+  if (!store) {
+    res.status(404).json({ success: false, error: 'No matching Lazada store found' });
+    return null;
+  }
+  if (store.user_id !== user.id) {
+    res.status(403).json({ success: false, error: 'Forbidden' });
+    return null;
+  }
+
+  return { user, store };
+}
+
+// Same failure body shape as api/shopee/order-action.js, so the Orders page's
+// error handling reads both platforms alike. lazada_response carries Lazada's
+// full payload for the console.
+function sendFulfilError(res, err, extra = {}) {
+  const step = err instanceof LazadaStepError ? err.step : 'unknown';
+  if (!(err instanceof LazadaStepError)) console.error(err);
+  return res.status(502).json({
+    success: false,
+    step,
+    error: err.message,
+    lazada_response: err instanceof LazadaStepError ? err.lazadaResponse : null,
+    ...extra,
+  });
+}
+
+async function handlePack(req, res) {
+  const auth = await authorizeLazadaStore(req, res, 'pack');
+  if (!auth) return;
+
+  const { order_sn } = req.body ?? {};
+  if (!order_sn) return res.status(400).json({ success: false, error: 'order_sn is required' });
+
+  try {
+    const result = await packLazadaOrder(auth.store, order_sn);
+    return res.status(200).json({ success: true, action: 'pack', order_sn, ...result });
+  } catch (err) {
+    return sendFulfilError(res, err, { action: 'pack', order_sn });
+  }
 }
 
 // Token health for the signed-in user's Lazada shops. lazada_shops has RLS on

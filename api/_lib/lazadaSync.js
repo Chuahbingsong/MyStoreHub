@@ -37,7 +37,7 @@ export const SYNC_TIME_BUDGET_MS = 45_000;
 // CONFIRMED: Lazada's business APIs live on per-country gateways. The generic
 // api.lazada.com/rest host that LAZADA_API_HOST in _lib/lazada.js points at is
 // NOT used here — the country gateway is resolved from lazada_shops.country.
-const COUNTRY_GATEWAYS = {
+export const COUNTRY_GATEWAYS = {
   MY: 'https://api.lazada.com.my/rest',
   SG: 'https://api.lazada.sg/rest',
   TH: 'https://api.lazada.co.th/rest',
@@ -104,6 +104,10 @@ const COUNTRY_CURRENCIES = {
 const STATUS_PROGRESS_RANK = {
   unpaid: 0,
   pending: 1,
+  // A package recreated via /order/package/repack. Lazada's Order Status Flow
+  // doc lists it beside `pending` as the only statuses /order/fulfill/pack
+  // accepts, so it ranks with pending and maps to To Pack.
+  repacked: 1,
   packed: 2,
   ready_to_ship: 3,
   shipped: 4,
@@ -197,7 +201,7 @@ const TERMINAL_ORDER_STATUSES = new Set(['canceled', 'returned']);
  * vocabulary change loud (the UI has no label for it either, so the order lands
  * in the "Other" tab and warns) rather than silently mis-bucketing the order.
  */
-function collapseStatuses(rawStatuses, orderId) {
+export function collapseStatuses(rawStatuses, orderId) {
   const statuses = (Array.isArray(rawStatuses) ? rawStatuses : [rawStatuses])
     .filter((s) => typeof s === 'string' && s.trim() !== '')
     .map((s) => s.trim());
@@ -396,7 +400,7 @@ async function lazadaGet(host, path, accessToken, params, label) {
  * callback and is one-to-one with the stores mirror row. The seller_id fallback
  * only exists for legacy rows connected before store_id was populated.
  */
-async function loadShopCredentials(store) {
+export async function loadShopCredentials(store) {
   const { data: byStore, error: byStoreError } = await supabaseAdmin
     .from('lazada_shops')
     .select('seller_id, country, store_id')
@@ -598,6 +602,12 @@ function mapOrderToRow(storeId, currency, lazadaOrder, items) {
     // single-value limitation Shopee's package_number already has.
     courier_name: firstItem.shipment_provider ?? null,
     tracking_number: firstItem.tracking_code ?? null,
+    // Lazada's package id (e.g. "FP0946..."), set once the order is packed —
+    // the handle /order/package/document/get and /order/package/rts take.
+    // Stored in Shopee's package_number column so Scan's existing
+    // package_number lookup finds Lazada parcels too. Same single-value
+    // limitation as tracking_number above for a multi-package order.
+    package_number: firstItem.package_id || null,
     // CONFIRMED: created_at arrives as "2026-08-08 14:16:45 +0800", which
     // new Date() parses correctly.
     order_created_at: lazadaOrder.created_at ? new Date(lazadaOrder.created_at).toISOString() : null,
