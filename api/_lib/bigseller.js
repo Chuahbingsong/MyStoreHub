@@ -92,9 +92,16 @@ const money = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
-const isoFromMs = (v) => {
+// BigSeller's epoch fields (orderCreateTime, payTime, ...) are Malaysia local
+// time (UTC+8) encoded as if it were UTC, so they read 8 hours too late: the
+// order shown as "06 Dec 13:24" really happened at 13:24 KL = 05:24 UTC.
+// Confirmed against order 17357246772. This is the ONLY place a BigSeller epoch
+// becomes a timestamp — every stored time field must go through it, otherwise
+// evening orders land on the wrong Kuala Lumpur day in the sales report.
+const BIGSELLER_EPOCH_SKEW_MS = 8 * 3600 * 1000;
+const isoFromBigSellerMs = (v) => {
   const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : null;
+  return Number.isFinite(n) && n > 0 ? new Date(n - BIGSELLER_EPOCH_SKEW_MS).toISOString() : null;
 };
 
 // One compact order as the extension sends it (the extension drops the fee
@@ -127,8 +134,8 @@ export function mapOrder(storeId, o) {
     courier_name: text(o.courier, 120),
     tracking_number: text(o.tracking_no, 80),
     package_number: text(o.package_no, 80),
-    order_created_at: isoFromMs(o.created_ms),
-    paid_at: isoFromMs(o.paid_ms),
+    order_created_at: isoFromBigSellerMs(o.created_ms),
+    paid_at: isoFromBigSellerMs(o.paid_ms),
     bigseller_order_id: text(o.bigseller_id, 30),
     // The extension sets `cancel` for rows in BigSeller's "In Cancel" tab.
     // BigSeller doesn't expose TikTok's cancel id / deadline there.

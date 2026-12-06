@@ -14,8 +14,8 @@ where s.platform = 'tiktok' and s.ingest_source = 'bigseller'
 group by 1 order by 1 desc;
 
 -- 2) Spot-check individual orders: stored instant vs what BigSeller shows.
---    Expect created_utc to equal BigSeller's orderCreateTimeStr only if
---    BigSeller displays UTC; created_kl is the time the report uses.
+--    BigSeller's orderCreateTimeStr is KL local time, so after the 8h fix
+--    created_kl must equal it (e.g. 06 Dec 13:24 -> created_kl 13:24).
 select o.platform_order_id, o.order_status,
        o.order_created_at at time zone 'UTC'                as created_utc,
        o.order_created_at at time zone 'Asia/Kuala_Lumpur'  as created_kl,
