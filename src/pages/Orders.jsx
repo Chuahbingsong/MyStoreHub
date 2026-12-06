@@ -517,7 +517,7 @@ function buyerHeadline(t, order) {
   return `${name} · ${order.region}`
 }
 
-function mapSupabaseOrder(row, storeNames) {
+function mapSupabaseOrder(row, storeNames, bigsellerStoreIds) {
   const platform = PLATFORM_LABELS[row.platform] ?? row.platform
   // shippedAt is passed for the website 'refunded' split (Returns vs
   // Cancelled) — see websiteRefundStatusKey in src/lib/orderStatus.js. It is
@@ -567,6 +567,9 @@ function mapSupabaseOrder(row, storeNames) {
     id: `#${row.platform_order_id}`,
     store_id: row.store_id,
     storeName,
+    // Orders of a BigSeller-fed store: Print AWB only, no Pack / cancel (the
+    // API refuses them with 403 as well — this just keeps the buttons honest).
+    viaBigSeller: bigsellerStoreIds?.has(row.store_id) ?? false,
     platform_order_id: row.platform_order_id,
     platform,
     buyer: row.buyer_name || null,
@@ -784,6 +787,10 @@ function renderLazadaActions(t, order, { grow, acting, onPack, onPrintAWB, print
 // raw TikTok status each API accepts, like Lazada's.
 function renderTikTokActions(t, order, { grow, acting, onPack, onPrintAWB, printing, onBuyerCancel }) {
   const tab = getOrderTab(order)
+
+  // BigSeller-fed store: Pack and buyer-cancel decisions are made in BigSeller.
+  // Only Print AWB (served from the label the extension stored) is offered.
+  if (order.viaBigSeller && !(tab === 'inprocess' && order.rawStatus === 'AWAITING_COLLECTION')) return null
 
   // Same neutral, identical Approve/Reject styling as Shopee and Lazada, only
   // while TikTok is waiting on the seller. Reject opens the reason picker
@@ -1211,6 +1218,11 @@ function OrderCard({
             {platformDisplayName(t, order.platform)}
           </span>
           {order.storeName && <span className="truncate">{order.storeName}</span>}
+          {order.viaBigSeller && (
+            <span className="shrink-0 rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-medium text-sky-800">
+              {t('orders.viaBigSeller')}
+            </span>
+          )}
           <span className="ml-auto shrink-0 font-mono tabular-nums text-gray-500">{order.id}</span>
           <span className="shrink-0 tabular-nums text-gray-400">
             {formatRelativeToNow(order.orderedAt)}
@@ -1354,7 +1366,7 @@ async function fetchOrdersQuery() {
   // can't eat into ORDERS_CEILING. See src/lib/storeVisibility.js.
   const storesRes = await supabase
     .from('stores')
-    .select('id, shop_id, shop_name, platform, orders_hidden')
+    .select('id, shop_id, shop_name, platform, orders_hidden, ingest_source')
   const hiddenIds = hiddenStoreIds(storesRes.data)
 
   const ordersRes = await selectAllPaged(
@@ -1372,13 +1384,16 @@ async function fetchOrdersQuery() {
   const hasShopeeStore = (storesRes.data ?? []).some((store) => store.platform === 'shopee')
 
   const storeNames = {}
+  const bigsellerStoreIds = new Set()
   ;(storesRes.data ?? []).forEach((store) => {
     storeNames[store.id] = store.shop_name || store.shop_id
+    // Read-only TikTok store fed by the BigSeller extension (stores.ingest_source).
+    if (store.ingest_source === 'bigseller') bigsellerStoreIds.add(store.id)
   })
 
   const orders =
     !ordersRes.error && ordersRes.data
-      ? ordersRes.data.map((row) => mapSupabaseOrder(row, storeNames))
+      ? ordersRes.data.map((row) => mapSupabaseOrder(row, storeNames, bigsellerStoreIds))
       : []
 
   return {

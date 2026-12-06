@@ -1,0 +1,23 @@
+{
+  "manifest_version": 3,
+  "name": "MyStore Hub – BigSeller sync",
+  "description": "Pushes TikTok shop orders and shipping labels from your logged-in BigSeller tab to MyStore Hub.",
+  "version": "1.0.0",
+  "permissions": ["storage", "alarms", "scripting"],
+  "host_permissions": [
+    "https://www.bigseller.com/*",
+    "https://*.bigseller.pro/*",
+    "https://mystorehub.vercel.app/*"
+  ],
+  "optional_host_permissions": ["https://*/*"],
+  "background": { "service_worker": "background.js" },
+  "content_scripts": [
+    {
+      "matches": ["https://www.bigseller.com/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ],
+  "options_ui": { "page": "options.html", "open_in_tab": true },
+  "action": { "default_title": "MyStore Hub – BigSeller sync" }
+}

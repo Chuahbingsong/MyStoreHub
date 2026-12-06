@@ -98,7 +98,13 @@ function warnIfUnknownStatus(rawStatus, orderId) {
  * user's connected shops) can omit it.
  */
 export async function getTikTokStoresToSync({ userId, storeId } = {}) {
-  let query = supabaseAdmin.from('stores').select('*').eq('platform', 'tiktok');
+  // BigSeller-fed stores have no TikTok tokens; their orders arrive through
+  // the extension (api/_lib/bigseller.js), so sync and the cron never touch them.
+  let query = supabaseAdmin
+    .from('stores')
+    .select('*')
+    .eq('platform', 'tiktok')
+    .or('ingest_source.is.null,ingest_source.neq.bigseller');
   if (userId) query = query.eq('user_id', userId);
   if (storeId) {
     query = query.eq('id', storeId);

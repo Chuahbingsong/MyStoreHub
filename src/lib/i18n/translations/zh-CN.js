@@ -145,6 +145,7 @@ export default {
       editNameSaveAria: '保存店铺名称',
       editNameCancelAria: '取消编辑店铺名称',
       editNameEditAria: '编辑店铺名称',
+      bigsellerBadge: '通过 BigSeller · 只读',
       showOrders: {
         title: '显示订单',
         description: '关闭后隐藏该店铺的订单。店铺保持连接并继续同步。',
@@ -656,6 +657,7 @@ export default {
     error: '无法加载营业额明细，数据库函数可能尚未安装。',
   },
   orders: {
+    viaBigSeller: '通过 BigSeller（只读）',
     buyerMessage: {
       badge: '💬 买家留言',
       title: '买家留言',
