@@ -1,6 +1,6 @@
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { cacheEligibility } from './awbCache.js';
-import { fetchCachedPdfs, mergePdfBuffers, sortForMerge } from './awbMerge.js';
+import { fetchCachedPdfs, mergePdfBuffers, sortForMerge, trimJntForOrders } from './awbMerge.js';
 import {
   createShippingDocumentsWithTypeFallback,
   downloadShippingDocument,
@@ -94,7 +94,11 @@ async function generateLiveGroup(store, orders, perf) {
   );
 
   const { ready } = await waitForDocumentReady(store, created, typeByOrderSn, perf);
-  const pdf = await downloadShippingDocument(store, ready);
+  const readySet = new Set(ready);
+  const pdf = await trimJntForOrders(
+    await downloadShippingDocument(store, ready),
+    orders.filter((o) => readySet.has(o.platform_order_id)).map((o) => o.courier_name)
+  );
 
   return { pdf, printed: ready, skipped: skipped ?? [] };
 }

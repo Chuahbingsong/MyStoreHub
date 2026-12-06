@@ -1,5 +1,6 @@
 import crypto from 'crypto';
 import { PDFDocument } from 'pdf-lib';
+import { trimJntPdf } from './jntLabel.js';
 import { TIKTOK_APP_KEY, TIKTOK_API_BASE, generateSign, getValidTikTokToken, loadShopCredentials } from './tiktok.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
@@ -620,7 +621,9 @@ export async function fetchTikTokLabels(store, orderSns, { deadline = Infinity, 
     for (const [sn, packages] of packagesByOrder) {
       const missing = packages.filter((p) => !pdfByPackage.has(p));
       if (missing.length === 0) {
-        packages.forEach((p) => pdfs.push(pdfByPackage.get(p)));
+        const order = orders.get(sn);
+        const courier = order.shipping_provider || (order.line_items ?? []).find((li) => li.shipping_provider_name)?.shipping_provider_name;
+        for (const p of packages) pdfs.push(await trimJntPdf(pdfByPackage.get(p), courier));
         printedOrderSns.push(sn);
       } else {
         failed.push({ order_sn: sn, reason: missing.map((p) => `${p}: ${packageErrors.get(p) ?? 'not printed'}`).join('; ') });

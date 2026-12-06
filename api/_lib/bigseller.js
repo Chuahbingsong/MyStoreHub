@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { trimJntPdf } from './jntLabel.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { AWB_BUCKET, awbStoragePath, readCachedAwbPdf, CACHE_BLOCKED_STATUSES } from './awbCache.js';
 import { notifyStore } from './pushNotify.js';
@@ -425,7 +426,7 @@ export async function fetchBigSellerLabels(store, orderSns) {
   const sns = orderSns.map(String);
   const { data, error } = await supabaseAdmin
     .from('orders')
-    .select('platform_order_id, order_status, tracking_number, awb_cached_path, bigseller_label_tracking_no')
+    .select('platform_order_id, order_status, tracking_number, courier_name, awb_cached_path, bigseller_label_tracking_no')
     .eq('store_id', store.id)
     .in('platform_order_id', sns);
   if (error) throw new Error(`Could not read orders: ${error.message}`);
@@ -455,7 +456,7 @@ export async function fetchBigSellerLabels(store, orderSns) {
       const pdf = await readCachedAwbPdf(o.awb_cached_path);
       if (!pdf) failed.push({ order_sn: sn, reason: 'Stored label could not be read' });
       else {
-        pdfs.push(pdf);
+        pdfs.push(await trimJntPdf(pdf, o.courier_name));
         printedOrderSns.push(sn);
       }
     }

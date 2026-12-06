@@ -1,5 +1,8 @@
 import { PDFDocument } from 'pdf-lib';
 import { readCachedAwbPdf } from './awbCache.js';
+import { trimJntPdf } from './jntLabel.js';
+
+export { isJntCourier, trimJntPdf, trimJntForOrders } from './jntLabel.js';
 
 // Storage downloads are independent, so they overlap. Capped so a large
 // merge doesn't open a connection per order all at once.
@@ -96,7 +99,8 @@ export async function fetchCachedPdfs(orders, concurrency = CACHE_FETCH_CONCURRE
 
   await mapWithConcurrency(orders, concurrency, async (order) => {
     const buffer = await readCachedAwbPdf(order.awb_cached_path);
-    if (buffer) byOrderSn.set(order.platform_order_id, buffer);
+    // Stored PDFs stay as uploaded; J&T trimming happens on the way out.
+    if (buffer) byOrderSn.set(order.platform_order_id, await trimJntPdf(buffer, order.courier_name));
   });
 
   return byOrderSn;
