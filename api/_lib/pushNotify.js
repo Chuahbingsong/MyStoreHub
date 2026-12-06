@@ -7,7 +7,7 @@ import { isNewOrderStatus, NEW_ORDER_CANDIDATE_RAW_STATUSES } from '../../src/li
 // notifier for every platform (Shopee, Lazada, TikTok, TK 2/BigSeller, website):
 // each path writes its orders, then calls it. Dedup lives in the database
 // (orders.notified_new_at / notified_cancel_at, claimed atomically), never in
-// memory. One push per new order; buyer cancellation requests are batched per
+// memory. One push per store per run; buyer cancellation requests are batched per
 // store ("Kardon — 3 cancellation requests").
 
 // "New, actionable order" now means exactly what the Orders page's New
@@ -46,9 +46,11 @@ const MAX_NOTIFY_PER_RUN = 50;
 // naturally for any count ("1 个新订单" / "3 个新订单").
 const MESSAGES = {
   en: {
+    newOrders: (n) => (n === 1 ? '1 new order' : `${n} new orders`),
     cancels: (n) => (n === 1 ? '1 cancellation request' : `${n} cancellation requests`),
   },
   'zh-CN': {
+    newOrders: (n) => `${n} 个新订单`,
     cancels: (n) => `${n} 个取消申请`,
   },
 };
@@ -81,32 +83,20 @@ function ensureVapidConfigured() {
   return true;
 }
 
-// Same format for every platform:
-//   title: "New order · <store name>"           (instant-delivery: "⚡ New order · …")
-//   body:  "<first item> x<qty> (+N more) · RM<total>"
-// Tapping opens /orders with the order's id pre-filled in the search box.
-const MONEY_PREFIX = { MYR: 'RM', SGD: 'S$', USD: 'US$' };
+// Same format for every platform, ONE push per store per run:
+//   title: "<N> new order(s)"            (instant-delivery website order: "⚡ 1 new order")
+//   body:  "<Platform> · <store name>"
+// No item names, quantities or amounts. Tapping opens the Orders New tab; a
+// single-order push also pre-fills the search box (?q=) with that order.
+const PLATFORM_LABELS = { shopee: 'Shopee', lazada: 'Lazada', tiktok: 'TikTok', website: 'Website' };
 
-export function formatNewOrderBody(items, totalAmount, currency, fallbackLabel) {
-  const lines = (items ?? []).filter((i) => i?.product_name);
-  const first = lines[0];
-  let text = first
-    ? `${first.product_name} x${Number.isFinite(Number(first.quantity)) && Number(first.quantity) > 0 ? Number(first.quantity) : 1}`
-    : fallbackLabel;
-  if (lines.length > 1) text += ` (+${lines.length - 1} more)`;
-  const total = Number(totalAmount);
-  if (Number.isFinite(total)) {
-    const cur = (currency || 'MYR').toUpperCase();
-    text += ` · ${MONEY_PREFIX[cur] ?? `${cur} `}${total.toFixed(2)}`;
-  }
-  return text;
-}
-
-function newOrderPayload(storeName, order, items, instant, tag) {
+function newOrderPayload(platform, storeName, orders, instant, locale, tag) {
+  const label = PLATFORM_LABELS[platform] ?? platform;
+  const single = orders.length === 1;
   return {
-    title: `${instant ? '⚡ ' : ''}New order · ${storeName}`,
-    body: formatNewOrderBody(items, order.total_amount, order.currency, `Order ${order.platform_order_id}`),
-    url: `/orders?tab=new&q=${encodeURIComponent(order.platform_order_id)}`,
+    title: `${instant ? '⚡ ' : ''}${messagesFor(locale).newOrders(orders.length)}`,
+    body: `${label} · ${storeName}`,
+    url: single ? `/orders?tab=new&q=${encodeURIComponent(orders[0].platform_order_id)}` : '/orders?tab=new',
     tag,
     requireInteraction: true,
   };
@@ -220,7 +210,8 @@ async function claimOrders(orderIds, column) {
 /**
  * THE shared new-order notifier — every platform's path (cron sweep for
  * Shopee/Lazada/TikTok, TikTok webhook, website webhook, BigSeller ingest)
- * calls this after its orders are written. One push PER NEW ORDER, plus one
+ * calls this after its orders are written. One batched push per store per run for
+ * new orders (instant-delivery website orders get their own ⚡ push), plus one
  * batched push per store for buyer cancellation requests.
  *
  * Rules, all enforced here and nowhere else:
@@ -246,7 +237,7 @@ export async function notifyStore(store, options = {}) {
     const { data: candidates, error: newErr } = await supabaseAdmin
       .from('orders')
       .select(
-        'id, platform, order_status, payment_method, platform_order_id, delivery_method, total_amount, currency, paid_at, order_created_at, first_seen_at'
+        'id, platform, order_status, payment_method, platform_order_id, delivery_method, paid_at, order_created_at, first_seen_at'
       )
       .eq('store_id', store.id)
       .is('notified_new_at', null)
@@ -325,33 +316,30 @@ export async function notifyStore(store, options = {}) {
       const won = await claimOrders(fresh.map((o) => o.id), 'notified_new_at');
       const mine = fresh.filter((o) => won.has(o.id));
 
-      const itemsByOrder = new Map();
-      if (mine.length > 0 && subs.length > 0) {
-        const { data: itemRows, error: itemsErr } = await supabaseAdmin
-          .from('order_items')
-          .select('order_id, product_name, quantity')
-          .in('order_id', mine.map((o) => o.id));
-        if (itemsErr) console.error('[push] failed to load order items — using fallback body', itemsErr);
-        for (const row of itemRows ?? []) {
-          if (!itemsByOrder.has(row.order_id)) itemsByOrder.set(row.order_id, []);
-          itemsByOrder.get(row.order_id).push(row);
-        }
-      }
+      // Instant-delivery website orders are time-critical (a rider must be
+      // booked): each gets its own ⚡ push. Everything else is one push per run.
+      const isInstant = (o) => o.platform === 'website' && o.delivery_method === 'instant';
+      const instantOrders = mine.filter(isInstant);
+      const batch = mine.filter((o) => !isInstant(o));
+      const runStamp = Date.now();
 
-      for (const o of mine) {
-        if (subs.length > 0) {
-          const instant = o.platform === 'website' && o.delivery_method === 'instant';
-          const payload = newOrderPayload(
-            storeName,
-            o,
-            itemsByOrder.get(o.id),
-            instant,
-            `order-${store.id}-${o.platform_order_id}`
+      if (subs.length > 0) {
+        for (const o of instantOrders) {
+          accumulate(
+            await sendToSubscriptions(subs, (locale) =>
+              newOrderPayload(o.platform, storeName, [o], true, locale, `order-${store.id}-${o.platform_order_id}`)
+            )
           );
-          accumulate(await sendToSubscriptions(subs, () => payload));
         }
-        sent += 1;
+        if (batch.length > 0) {
+          accumulate(
+            await sendToSubscriptions(subs, (locale) =>
+              newOrderPayload(store.platform ?? batch[0].platform, storeName, batch, false, locale, `new-orders-${store.id}-${runStamp}`)
+            )
+          );
+        }
       }
+      sent += mine.length;
     }
 
     // CANCELLATION REQUESTS — one batched notification.
