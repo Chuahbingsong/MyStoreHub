@@ -12,6 +12,7 @@ import {
 } from './shopeeAwb.js';
 import { fetchLazadaLabels } from './lazadaFulfil.js';
 import { fetchTikTokLabels } from './tiktokFulfil.js';
+import { isBigSellerStore, fetchBigSellerLabels } from './bigseller.js';
 
 // Raw Lazada statuses that have a package (and so a label) but are still
 // with the seller. Shipped orders are out the door, like Shopee's SHIPPED.
@@ -25,7 +26,12 @@ export const TIKTOK_UNPRINTED_STATUSES = ['AWAITING_COLLECTION'];
 // couriers in one store's output, so each store is one group.
 const STORE_LABEL_FETCHERS = {
   lazada: { fetch: fetchLazadaLabels, name: 'Lazada' },
-  tiktok: { fetch: fetchTikTokLabels, name: 'TikTok' },
+  // BigSeller-fed TikTok stores serve the label stored by the extension.
+  tiktok: {
+    fetch: (store, sns, opts) =>
+      isBigSellerStore(store) ? fetchBigSellerLabels(store, sns, opts) : fetchTikTokLabels(store, sns, opts),
+    name: 'TikTok',
+  },
 };
 
 // --- Print All Unprinted -----------------------------------------------------

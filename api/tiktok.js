@@ -18,6 +18,12 @@ import {
   decideTikTokBuyerCancel,
 } from './_lib/tiktokFulfil.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
+import {
+  isBigSellerStore,
+  handleBigSellerIngest,
+  handleBigSellerAwb,
+  fetchBigSellerLabels,
+} from './_lib/bigseller.js';
 
 // Combines what used to be api/tiktok/auth.js and api/tiktok/callback.js into
 // one Vercel function (dispatched on ?action=) to stay under the Hobby plan's
@@ -45,9 +51,12 @@ function handler(req, res) {
   if (action === 'print-awb') return handlePrintAwb(req, res);
   if (action === 'cancel-options') return handleCancelOptions(req, res);
   if (action === 'buyer-cancel') return handleBuyerCancel(req, res);
+  // BigSeller extension (stores.ingest_source = 'bigseller'): own secret, not a user session.
+  if (action === 'bigseller-ingest') return handleBigSellerIngest(req, res);
+  if (action === 'bigseller-awb') return handleBigSellerAwb(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options or buyer-cancel',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest or bigseller-awb',
   });
 }
 
@@ -58,7 +67,7 @@ function handler(req, res) {
  * Supabase session, and a store_id that is a TikTok store owned by that user.
  * Writes the error response itself and returns null on any failure.
  */
-async function authorizeTikTokStore(req, res, label) {
+async function authorizeTikTokStore(req, res, label, { allowBigSeller = false } = {}) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
     res.status(405).json({ success: false, error: 'Method not allowed' });
@@ -108,6 +117,16 @@ async function authorizeTikTokStore(req, res, label) {
     res.status(403).json({ success: false, error: 'Forbidden' });
     return null;
   }
+  // BigSeller-fed stores are read-only here: the shop isn't authorised with
+  // TikTok, so there is nothing to call — Pack / cancel happen in BigSeller.
+  // Enforced server-side, not just by hiding the buttons.
+  if (isBigSellerStore(store) && !allowBigSeller) {
+    res.status(403).json({
+      success: false,
+      error: 'This store is read-only (synced from BigSeller). Do this in BigSeller.',
+    });
+    return null;
+  }
 
   return { user, store };
 }
@@ -142,7 +161,7 @@ const MAX_PRINT_ORDERS = 50;
  * Nothing is marked printed here — see api/shopee/confirm-awb-printed.js.
  */
 async function handlePrintAwb(req, res) {
-  const auth = await authorizeTikTokStore(req, res, 'print-awb');
+  const auth = await authorizeTikTokStore(req, res, 'print-awb', { allowBigSeller: true });
   if (!auth) return;
 
   const { order_sn_list } = req.body ?? {};
@@ -156,7 +175,9 @@ async function handlePrintAwb(req, res) {
   }
 
   try {
-    const { pdfs, printedOrderSns, failed, skipped } = await fetchTikTokLabels(auth.store, order_sn_list, {
+    // BigSeller stores serve the label the extension stored; others fetch live.
+    const fetchLabels = isBigSellerStore(auth.store) ? fetchBigSellerLabels : fetchTikTokLabels;
+    const { pdfs, printedOrderSns, failed, skipped } = await fetchLabels(auth.store, order_sn_list, {
       deadline: Date.now() + 45_000,
     });
 

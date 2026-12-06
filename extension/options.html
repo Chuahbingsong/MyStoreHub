@@ -1,0 +1,26 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <title>MyStore Hub – BigSeller sync</title>
+  <style>
+    body { font: 14px system-ui, sans-serif; max-width: 520px; margin: 32px auto; padding: 0 16px; color: #1f2937; }
+    label { display: block; margin-top: 14px; font-weight: 600; }
+    input[type=text], input[type=password] { width: 100%; padding: 8px; margin-top: 4px; box-sizing: border-box; }
+    button { margin: 16px 8px 0 0; padding: 8px 14px; cursor: pointer; }
+    #status { margin-top: 20px; padding: 10px; background: #f3f4f6; border-radius: 6px; white-space: pre-wrap; }
+    .bad { background: #fee2e2 !important; }
+    small { color: #6b7280; font-weight: 400; }
+  </style>
+</head>
+<body>
+  <h2>MyStore Hub – BigSeller sync</h2>
+  <label>MyStore Hub URL <input id="hubUrl" type="text" /></label>
+  <label>Ingest token <small>(BIGSELLER_INGEST_TOKEN from Vercel)</small> <input id="token" type="password" autocomplete="off" /></label>
+  <label>BigSeller shop id <small>(TK 2 = 3174667)</small> <input id="shopId" type="text" /></label>
+  <label><input id="enabled" type="checkbox" /> Sync every 5 minutes while a BigSeller tab is open</label>
+  <button id="save">Save</button><button id="syncNow">Sync now</button><button id="fullSync">Full resync</button>
+  <div id="status">…</div>
+  <script src="options.js"></script>
+</body>
+</html>

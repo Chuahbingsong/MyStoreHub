@@ -168,6 +168,7 @@ export default {
       editNameSaveAria: 'Save store name',
       editNameCancelAria: 'Cancel editing store name',
       editNameEditAria: 'Edit store name',
+      bigsellerBadge: 'via BigSeller · read-only',
       showOrders: {
         title: 'Show orders',
         description: 'Turn off to hide this store’s orders. It stays connected and keeps syncing.',
@@ -721,6 +722,7 @@ export default {
   },
   orders: {
     title: 'Orders',
+    viaBigSeller: 'via BigSeller (read-only)',
     searchPlaceholder: 'Search order ID or buyer name',
     clearSearch: 'Clear search',
     scanAria: 'Scan to check order',

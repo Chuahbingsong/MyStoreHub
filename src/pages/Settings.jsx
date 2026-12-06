@@ -684,6 +684,11 @@ export default function Settings() {
                           >
                             <Pencil className="h-3.5 w-3.5" />
                           </button>
+                          {store.ingest_source === 'bigseller' && (
+                            <span className="shrink-0 rounded-full bg-sky-100 px-2 py-0.5 text-[11px] font-semibold text-sky-800">
+                              {t('settings.connectedStores.bigsellerBadge')}
+                            </span>
+                          )}
                           {ordersHidden && (
                             <span className="flex shrink-0 items-center gap-1 rounded-full bg-amber-100 px-2 py-0.5 text-[11px] font-semibold text-amber-800">
                               <EyeOff className="h-3 w-3" />
