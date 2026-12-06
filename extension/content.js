@@ -60,21 +60,42 @@
     body: new URLSearchParams(obj).toString(),
   });
 
-  // All pages of one tab, optionally narrowed to a shop by BigSeller itself.
-  async function listOrders({ status, packState, shopId }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Pages of one tab, narrowed to a shop by BigSeller itself. `maxAgeDays`
+  // (shipped tab) stops paging once the list, sorted newest-first by `orderBy`,
+  // is older than the cutoff, so the whole history isn't pulled every cycle.
+  // Returns { rows, truncated }: truncated = stopped at the page cap with more
+  // pages left, so the caller must not conclude "order X isn't in this tab".
+  async function listOrders({ status, packState, orderBy, shopId, maxAgeDays, maxPages }) {
+    const cutoff = maxAgeDays ? Date.now() - maxAgeDays * 86400000 : null;
+    const pageCap = maxPages || 20;
     const rows = [];
-    for (let pageNo = 1; pageNo <= 20; pageNo++) {
-      const body = { ...LIST_TEMPLATE, status, packState, pageNo, shopId: shopId ? Number(shopId) : null };
+    let truncated = false;
+    for (let pageNo = 1; pageNo <= pageCap; pageNo++) {
+      const body = { ...LIST_TEMPLATE, status, packState, orderBy, pageNo, shopId: shopId ? Number(shopId) : null };
       const data = await call('/order/v2/new/pageList.json', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json;charset=UTF-8' },
         body: JSON.stringify(body),
       });
       const page = data?.page;
-      rows.push(...(page?.rows ?? []));
+      const pageRows = page?.rows ?? [];
+      let allOld = pageRows.length > 0;
+      for (const r of pageRows) {
+        // Shipped tab is sorted by ship time; a row with no time is kept and
+        // never ends the paging.
+        const at = cutoff ? Number(r.shippedTime ?? r.finalActionTime) || null : null;
+        if (at !== null && at < cutoff) continue;
+        allOld = false;
+        rows.push(r);
+      }
       if (!page || pageNo >= (page.totalPage || 1)) break;
+      if (cutoff && allOld) break;
+      if (pageNo === pageCap) truncated = true;
+      else await sleep(250);
     }
-    return rows;
+    return { rows, truncated };
   }
 
   // Starts BigSeller's label job and waits for the PDF's temporary URL.

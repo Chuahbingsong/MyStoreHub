@@ -29,6 +29,10 @@ const UPSERT_CHUNK = 100;
 // cycle. Small on purpose: each is a request to BigSeller from the user's tab.
 const MAX_LABELS_PER_CYCLE = 5;
 const MAX_CONFIRMS_PER_CYCLE = 10;
+// Statuses where MyStore Hub still offers the seller something to do; used to
+// tell the extension which open orders no BigSeller tab returned.
+const OPEN_STATUSES = ['AWAITING_SHIPMENT', 'PARTIALLY_SHIPPING', 'AWAITING_COLLECTION'];
+const MAX_OPEN_IDS = 1000;
 
 export function isBigSellerStore(store) {
   return store?.ingest_source === BIGSELLER_SOURCE;
@@ -99,7 +103,9 @@ const isoFromMs = (v) => {
 //
 // EVERY key is present on EVERY row: a batch upsert NULLs a key that is
 // missing from some rows, so "leave untouched" can only be done by omitting
-// the column from all rows (shipped_at, awb_*, tiktok_cancel_* are omitted).
+// the column from all rows (shipped_at, awb_* are omitted). The buyer-cancel
+// columns ARE sent on every row (null when not cancelling) so a request that
+// BigSeller no longer lists under In Cancel clears itself.
 export function mapOrder(storeId, o) {
   const id = String(o?.platform_order_id ?? '');
   const status = String(o?.status ?? '');
@@ -124,6 +130,12 @@ export function mapOrder(storeId, o) {
     order_created_at: isoFromMs(o.created_ms),
     paid_at: isoFromMs(o.paid_ms),
     bigseller_order_id: text(o.bigseller_id, 30),
+    // The extension sets `cancel` for rows in BigSeller's "In Cancel" tab.
+    // BigSeller doesn't expose TikTok's cancel id / deadline there.
+    tiktok_cancel_state: o.cancel === true ? 'awaiting_seller' : null,
+    tiktok_cancel_deadline: null,
+    tiktok_cancel_id: null,
+    buyer_cancel_reason: o.cancel === true ? text(o.cancel_reason) : null,
     synced_at: new Date().toISOString(),
   };
 }
@@ -247,7 +259,7 @@ export async function handleBigSellerIngest(req, res) {
     await supabaseAdmin.from('stores').update({ ingest_last_push_at: new Date().toISOString() }).eq('id', store.id);
 
     // --- what the extension should do next ---
-    const [labelsRes, confirmRes] = await Promise.all([
+    const [labelsRes, confirmRes, openRes] = await Promise.all([
       supabaseAdmin
         .from('orders')
         .select('platform_order_id, bigseller_order_id, tracking_number, awb_cached_path, bigseller_label_tracking_no')
@@ -265,7 +277,14 @@ export async function handleBigSellerIngest(req, res) {
         .not('bigseller_order_id', 'is', null)
         .not('bigseller_print_batch_no', 'is', null)
         .limit(MAX_CONFIRMS_PER_CYCLE),
+      supabaseAdmin
+        .from('orders')
+        .select('platform_order_id')
+        .eq('store_id', store.id)
+        .or(`order_status.in.(${OPEN_STATUSES.join(',')}),tiktok_cancel_state.not.is.null`)
+        .limit(MAX_OPEN_IDS),
     ]);
+    if (openRes.error) console.error('[bigseller] open-order lookup failed', openRes.error);
 
     const needLabel = (labelsRes.data ?? [])
       .filter((o) => !o.awb_cached_path || o.bigseller_label_tracking_no !== o.tracking_number)
@@ -304,6 +323,8 @@ export async function handleBigSellerIngest(req, res) {
       invalid,
       need_label: needLabel,
       confirm_print: confirmPrint,
+      // null (not []) when the lookup failed, so the extension skips its check.
+      open_order_ids: openRes.error || (openRes.data?.length ?? 0) >= MAX_OPEN_IDS ? null : openRes.data.map((o) => o.platform_order_id),
     });
   } catch (err) {
     console.error('[bigseller] ingest failed', err);

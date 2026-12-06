@@ -10,9 +10,21 @@ const DEFAULTS = {
   shopId: '3174667', // BigSeller shopId of "TK 2"
   enabled: true,
 };
-// Verified tab only. To add more BigSeller tabs (e.g. shipped), add an entry
-// with the exact `status` / `packState` BigSeller's own request uses.
-const TABS = [{ status: 'processing', packState: '3' }];
+// BigSeller tabs to read — status / packState / orderBy are exactly what
+// BigSeller's own pageList.json request sends for that tab. A tab only
+// DISCOVERS orders: each order's MyStore Hub status comes from the row's
+// platformState, never from the tab. The one exception is `cancel`: rows in
+// "In Cancel" are buyer cancel requests, which TikTok doesn't put in a status.
+const TABS = [
+  { key: 'new', status: 'new', packState: '0', orderBy: 'orderTime' },
+  { key: 'processing', status: 'processing', packState: '3', orderBy: 'paidTime' },
+  { key: 'pickup', status: 'pickup', packState: '', orderBy: 'paidTime' },
+  // Recent only, so the whole shipped history isn't pulled every 5 minutes.
+  { key: 'shipped', status: 'shipped', packState: '', orderBy: 'shipTime', maxAgeDays: 14, maxPages: 10 },
+  { key: 'cancel', status: 'In Cancel', packState: '', orderBy: 'expireTime' },
+];
+// Labels are only fetched for orders seen in these tabs (and not in Cancel).
+const LABEL_TABS = ['processing', 'pickup'];
 
 const PERIOD_MIN = 5;
 const FULL_RESYNC_EVERY = 12; // cycles (~1h): resend everything, not just changes
@@ -89,6 +101,8 @@ function toCompact(r) {
     package_no: r.packageNo,
     buyer_name: r.buyerUsername || r.contactPerson,
     recipient: r.recipient,
+    cancel: !!r.__cancel,
+    cancel_reason: r.buyerCancelReason,
     created_ms: r.orderCreateTime,
     paid_ms: r.payTime,
     print_label_mark: r.printLabelMark,
@@ -135,10 +149,25 @@ async function sync(reason) {
     const full = cycle % FULL_RESYNC_EVERY === 0 || reason === 'manual-full';
 
     // 1. Orders of this shop only (filtered by BigSeller AND re-checked here).
-    const rows = [];
-    for (const t of TABS) rows.push(...(await ask(tab.id, { type: 'bs-list', ...t, shopId: cfg.shopId })));
-    const mine = rows.filter((r) => r.platform === 'tiktok' && String(r.shopId) === String(cfg.shopId) && r.platformOrderId);
-    const compact = mine.map(toCompact);
+    //    An order can show in two tabs; keep one row and remember where it was.
+    const byId = new Map();
+    let truncated = false;
+    for (const t of TABS) {
+      const { rows, truncated: cut } = await ask(tab.id, { type: 'bs-list', ...t, shopId: cfg.shopId });
+      truncated ||= cut;
+      for (const r of rows) {
+        if (r.platform !== 'tiktok' || String(r.shopId) !== String(cfg.shopId) || !r.platformOrderId) continue;
+        const id = String(r.platformOrderId);
+        const seen = byId.get(id) ?? { row: r, tabs: new Set() };
+        seen.tabs.add(t.key);
+        byId.set(id, seen);
+      }
+    }
+    for (const { row, tabs } of byId.values()) row.__cancel = tabs.has('cancel');
+    const compact = [...byId.values()].map((v) => toCompact(v.row));
+    const labelable = new Set(
+      [...byId].filter(([, v]) => !v.tabs.has('cancel') && LABEL_TABS.some((k) => v.tabs.has(k))).map(([id]) => id)
+    );
 
     // 2. Only what changed since the last successful push.
     const nextHashes = { ...hashes };
@@ -152,9 +181,10 @@ async function sync(reason) {
     // 3. Push (always at least one request: it doubles as the heartbeat and
     //    is how MyStore Hub tells us which labels / print-confirms it wants).
     let reply = null;
-    const chunks = changed.length ? changed.length : 0;
-    for (let i = 0; i < Math.max(chunks, 1); i += PUSH_CHUNK) {
+    let invalid = 0;
+    for (let i = 0; i < Math.max(changed.length, 1); i += PUSH_CHUNK) {
       reply = await hub(cfg, 'bigseller-ingest', { shop_id: cfg.shopId, orders: changed.slice(i, i + PUSH_CHUNK) });
+      invalid += reply.invalid ?? 0;
     }
     await set({ hashes: nextHashes }); // only after every chunk succeeded
 
@@ -162,6 +192,7 @@ async function sync(reason) {
     let labels = 0;
     const labelErrors = [];
     for (const want of reply.need_label ?? []) {
+      if (!labelable.has(want.platform_order_id)) continue; // only In Process / To Pickup
       if ((labelBackoff[want.platform_order_id] ?? 0) > Date.now()) continue;
       try {
         const { fileUrl, printBatchNo } = await ask(tab.id, { type: 'bs-label', bigsellerId: want.bigseller_id });
@@ -201,16 +232,30 @@ async function sync(reason) {
     }
     if (confirmedIds.length) await hub(cfg, 'bigseller-ingest', { shop_id: cfg.shopId, orders: [], confirmed: confirmedIds });
 
+    // 6. Orders MyStore Hub still treats as open that no tab returned. Not
+    //    guessed at or changed: only reported. Skipped when a tab was cut short.
+    let missing = [];
+    if (!truncated && Array.isArray(reply.open_order_ids)) {
+      missing = reply.open_order_ids.filter((id) => !byId.has(String(id)));
+    }
+
     await set({ cycle, labelBackoff, confirmTries });
     const errText = labelErrors.length ? ` · ${labelErrors.length} problem(s): ${labelErrors[0]}` : '';
+    const missingText = missing.length
+      ? ` · ${missing.length} order(s) not found in any tab (${missing.slice(0, 3).join(', ')}${missing.length > 3 ? ', …' : ''})`
+      : '';
+    const extraText =
+      (invalid ? ` · ${invalid} row(s) rejected by MyStore Hub` : '') +
+      (truncated ? ' · a tab hit its page limit (missing-order check skipped)' : '');
+    const warn = labelErrors.length > 0 || missing.length > 0 || invalid > 0;
     await set({
       lastStatus: {
         at: Date.now(),
-        ok: labelErrors.length === 0,
-        text: `${compact.length} order(s) seen, ${changed.length} pushed, ${labels} label(s) sent, ${confirmedIds.length} marked printed${errText}`,
+        ok: !warn,
+        text: `${compact.length} order(s) seen, ${changed.length} pushed, ${labels} label(s) sent, ${confirmedIds.length} marked printed${errText}${missingText}${extraText}`,
       },
     });
-    badge(labelErrors.length ? '!' : 'ok', labelErrors.length ? '#d97706' : '#16a34a');
+    badge(warn ? '!' : 'ok', warn ? '#d97706' : '#16a34a');
   } catch (err) {
     console.error('[bigseller-sync]', err);
     await set({ lastStatus: { at: Date.now(), ok: false, text: String(err?.message || err) } });
