@@ -150,10 +150,11 @@ async function handler(req, res) {
   // TikTok Shop and Lazada order sync. Both are fully separate from the Shopee
   // pipeline below — their own store queries (platform = 'tiktok' / 'lazada'),
   // their own sync functions. Deliberately NOT run through syncOneStore:
-  // autoPack/autoBoost/notifyStore and syncStoreOrders' tracking-number
+  // autoPack/autoBoost and syncStoreOrders' tracking-number
   // backfill are all written against Shopee's literal order_status strings
   // (READY_TO_SHIP, IN_CANCEL, etc.), so they must never see a TikTok or Lazada
-  // store. The `stores` query below is already filtered to platform = 'shopee',
+  // store. (notifyStore is the exception: it is platform-aware and is called
+  // per store by the two stages below.) The `stores` query below is already filtered to platform = 'shopee',
   // which is what keeps them out — neither block adds to that array.
   //
   // The two stages run CONCURRENTLY with each other. They hit different APIs
@@ -163,6 +164,19 @@ async function handler(req, res) {
   // `deadline` computed above, so neither can push past the budget.
   let totalTikTokOrders = 0;
   let totalLazadaOrders = 0;
+
+  // New-order push for a TikTok/Lazada store, right after its orders landed.
+  // Same shared notifier the Shopee loop uses (once-per-order, 30-min window,
+  // hidden stores skipped). Never throws: a push failure must not fail the sync.
+  async function pushNewOrders(store) {
+    if (Date.now() >= deadline) return;
+    try {
+      await notifyStore(store, { deadline });
+    } catch (err) {
+      console.error('[cron/sync-all] push notify failed for store', store.id, err);
+      preSyncErrors.push({ storeId: store.id, type: 'push', error: String(err?.message ?? err) });
+    }
+  }
 
   // Each stage swallows its own failures into preSyncErrors and never rejects,
   // so the Promise.all below can't lose one platform's work to the other's
@@ -181,7 +195,11 @@ async function handler(req, res) {
 
       console.log('[cron/sync-all] syncing orders for', storesToSync.length, 'TikTok store(s)');
       const outcomes = await Promise.allSettled(
-        storesToSync.map((store) => syncTikTokShopOrders(store, { deadline }))
+        storesToSync.map(async (store) => {
+          const result = await syncTikTokShopOrders(store, { deadline });
+          await pushNewOrders(store);
+          return result;
+        })
       );
       outcomes.forEach((outcome, i) => {
         if (outcome.status === 'rejected') {
@@ -221,7 +239,10 @@ async function handler(req, res) {
       const outcomes = await Promise.allSettled(
         storesToSync.map((store, i) =>
           new Promise((resolve) => setTimeout(resolve, i * LAZADA_SHOP_STAGGER_MS)).then(() =>
-            syncLazadaShopOrders(store, { deadline })
+            syncLazadaShopOrders(store, { deadline }).then(async (result) => {
+              await pushNewOrders(store);
+              return result;
+            })
           )
         )
       );

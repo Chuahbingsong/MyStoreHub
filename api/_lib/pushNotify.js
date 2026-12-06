@@ -1,24 +1,14 @@
 import webpush from 'web-push';
 import { supabaseAdmin } from './supabaseAdmin.js';
-import { acquireSyncLock, logSyncStart, logSyncComplete } from './shopeeSync.js';
+import { logSyncStart, logSyncComplete } from './shopeeSync.js';
 import { isNewOrderStatus, NEW_ORDER_CANDIDATE_RAW_STATUSES } from '../../src/lib/orderStatus.js';
 
-// Server-side Web Push sender, run from the cron path (api/cron/sync-all.js)
-// after a store's orders have been synced into Supabase. Sends ONE batched
-// notification per store per event — "Kardon — 3 new orders" rather than three
-// separate pushes — and stamps the persisted marker columns
-// orders.notified_new_at / notified_cancel_at (same "touch once" pattern as
-// auto_pack_status) so every order is counted in exactly ONE notification,
-// ever. Dedup is NEVER in-memory state.
-//
-// One notification PER STORE (not one combined across stores): the store name
-// is the most useful thing to lead with, and each event's deep-link
-// (/orders?tab=new, /orders?tab=cancelRequests) lands on a tab that already
-// shows that store's orders — a combined "5 across 3 stores" push would drop
-// the store identity and still deep-link to the same generic tab. It also fits
-// the architecture: notifyStore runs per-store and concurrently, each with its
-// own deadline, so there is no cross-store aggregation point to hook without
-// complicating the once-only stamping.
+// Server-side Web Push sender. notifyStore() below is the ONE new-order
+// notifier for every platform (Shopee, Lazada, TikTok, TK 2/BigSeller, website):
+// each path writes its orders, then calls it. Dedup lives in the database
+// (orders.notified_new_at / notified_cancel_at, claimed atomically), never in
+// memory. One push per new order; buyer cancellation requests are batched per
+// store ("Kardon — 3 cancellation requests").
 
 // "New, actionable order" now means exactly what the Orders page's New
 // Orders tab means — see isNewOrderStatus() / isNewOrderStatusKey() in
@@ -56,13 +46,9 @@ const MAX_NOTIFY_PER_RUN = 50;
 // naturally for any count ("1 个新订单" / "3 个新订单").
 const MESSAGES = {
   en: {
-    instantTitle: (orderNo) => `⚡ Instant delivery — ${orderNo}`,
-    newOrders: (n) => (n === 1 ? '1 new order' : `${n} new orders`),
     cancels: (n) => (n === 1 ? '1 cancellation request' : `${n} cancellation requests`),
   },
   'zh-CN': {
-    instantTitle: (orderNo) => `⚡ 即时配送 — ${orderNo}`,
-    newOrders: (n) => `${n} 个新订单`,
     cancels: (n) => `${n} 个取消申请`,
   },
 };
@@ -95,24 +81,32 @@ function ensureVapidConfigured() {
   return true;
 }
 
-function newOrderPayload(storeName, count, locale, tag) {
-  return {
-    title: storeName,
-    body: messagesFor(locale).newOrders(count),
-    url: '/orders?tab=new',
-    tag,
-    requireInteraction: true,
-  };
+// Same format for every platform:
+//   title: "New order · <store name>"           (instant-delivery: "⚡ New order · …")
+//   body:  "<first item> x<qty> (+N more) · RM<total>"
+// Tapping opens /orders with the order's id pre-filled in the search box.
+const MONEY_PREFIX = { MYR: 'RM', SGD: 'S$', USD: 'US$' };
+
+export function formatNewOrderBody(items, totalAmount, currency, fallbackLabel) {
+  const lines = (items ?? []).filter((i) => i?.product_name);
+  const first = lines[0];
+  let text = first
+    ? `${first.product_name} x${Number.isFinite(Number(first.quantity)) && Number(first.quantity) > 0 ? Number(first.quantity) : 1}`
+    : fallbackLabel;
+  if (lines.length > 1) text += ` (+${lines.length - 1} more)`;
+  const total = Number(totalAmount);
+  if (Number.isFinite(total)) {
+    const cur = (currency || 'MYR').toUpperCase();
+    text += ` · ${MONEY_PREFIX[cur] ?? `${cur} `}${total.toFixed(2)}`;
+  }
+  return text;
 }
 
-// One push per instant-delivery order: it is time-critical (a rider has to be
-// booked), so it gets its own title carrying the order number instead of being
-// folded into the batched count.
-function instantOrderPayload(storeName, orderNo, locale, tag) {
+function newOrderPayload(storeName, order, items, instant, tag) {
   return {
-    title: messagesFor(locale).instantTitle(orderNo),
-    body: storeName,
-    url: '/orders?tab=new',
+    title: `${instant ? '⚡ ' : ''}New order · ${storeName}`,
+    body: formatNewOrderBody(items, order.total_amount, order.currency, `Order ${order.platform_order_id}`),
+    url: `/orders?tab=new&q=${encodeURIComponent(order.platform_order_id)}`,
     tag,
     requireInteraction: true,
   };
@@ -182,29 +176,58 @@ async function deleteSubscriptions(ids) {
   }
 }
 
-// Stamps EVERY order in a batch so none is ever notified for this event again —
-// called after the send attempt, regardless of per-device delivery success (a
-// transient delivery failure must not cause a re-notify next tick; it's
-// surfaced in sync_logs / console instead). The count already shown to the user
-// equals this batch's size, so stamping the whole batch is what keeps the
-// once-only guarantee intact under batching.
-async function stampNotifiedBatch(orderIds, column) {
-  if (orderIds.length === 0) return;
-  const { error } = await supabaseAdmin
+// Only orders whose newest timestamp (paid_at / order_created_at) is this recent
+// get a push. Anything older that is still unnotified — first sync of a store,
+// a backfill, a Full resync, a store that was offline — is stamped SILENTLY so
+// it can never be announced later.
+export const NEW_ORDER_WINDOW_MS = 30 * 60 * 1000;
+
+const SWEEP_CANDIDATE_LIMIT = 100;
+
+// When the order "became new": the later of paid and created (an order created
+// 45 min ago but paid 2 min ago is fresh). first_seen_at is the fallback for
+// rows whose platform gave no usable date (e.g. BigSeller rows without one).
+function orderReferenceMs(o) {
+  const times = [o.paid_at, o.order_created_at]
+    .map((v) => (v ? new Date(v).getTime() : NaN))
+    .filter(Number.isFinite);
+  if (times.length > 0) return Math.max(...times);
+  const seen = o.first_seen_at ? new Date(o.first_seen_at).getTime() : NaN;
+  return Number.isFinite(seen) ? seen : 0;
+}
+
+// Atomically claims orders for notification: `UPDATE ... WHERE col IS NULL
+// RETURNING id`. Postgres lets exactly one concurrent caller win each row, so
+// the website webhook, the cron sweep, a foreground sync and a BigSeller push
+// racing on the same order can never double-send. Claim happens BEFORE the
+// send (at-most-once): a crash mid-send loses that one push rather than ever
+// repeating it. Returns the set of ids this caller won.
+async function claimOrders(orderIds, column) {
+  if (orderIds.length === 0) return new Set();
+  const { data, error } = await supabaseAdmin
     .from('orders')
     .update({ [column]: new Date().toISOString() })
-    .in('id', orderIds);
+    .in('id', orderIds)
+    .is(column, null)
+    .select('id');
   if (error) {
-    console.error(`[push] failed to stamp ${column} for ${orderIds.length} order(s)`, error);
+    console.error(`[push] failed to claim ${column} for ${orderIds.length} order(s)`, error);
+    return new Set();
   }
+  return new Set((data ?? []).map((r) => r.id));
 }
 
 /**
- * Notifies a store's owner about newly-actionable orders and buyer cancellation
- * requests, as ONE batched notification per event with the order count and
- * store name. Shares the caller's per-store deadline — never a fresh window —
- * and is a no-op cost when the user has no push subscriptions (every candidate
- * is still stamped so enabling push later doesn't blast history).
+ * THE shared new-order notifier — every platform's path (cron sweep for
+ * Shopee/Lazada/TikTok, TikTok webhook, website webhook, BigSeller ingest)
+ * calls this after its orders are written. One push PER NEW ORDER, plus one
+ * batched push per store for buyer cancellation requests.
+ *
+ * Rules, all enforced here and nowhere else:
+ *  - once per order, ever (orders.notified_new_at, claimed atomically)
+ *  - only orders that count as "New Orders" (isNewOrderStatus)
+ *  - only if fresh (NEW_ORDER_WINDOW_MS); older unnotified orders are stamped silently
+ *  - stores with orders_hidden = true never push (candidates stamped silently)
  *
  * options.deadline: absolute Date.now()-comparable timestamp to stop by.
  */
@@ -214,54 +237,24 @@ export async function notifyStore(store, options = {}) {
   if (!ensureVapidConfigured()) {
     return { storeId: store.id, sent: 0, skipped: 'vapid-not-configured' };
   }
-
   if (Date.now() >= deadline) {
     return { storeId: store.id, sent: 0, skipped: 'no-time-budget' };
   }
 
-  // One lock across cron/foreground so overlapping runs can't double-send
-  // before the markers are stamped.
-  const canProceed = await acquireSyncLock(store.id, 'push');
-  if (!canProceed) {
-    console.log(`[push] [${store.id}] already in progress elsewhere, skipping`);
-    return { storeId: store.id, sent: 0, locked: true };
-  }
-
-  const logId = await logSyncStart(store.id, 'push');
-
+  let logId = null;
   try {
-    // New actionable orders: never notified, currently in a status that COULD
-    // qualify (see NEW_ORDER_CANDIDATE_RAW_STATUSES above). Fetches
-    // platform/order_status/payment_method too, because the UNPAID+COD half
-    // of the rule can't be expressed as a static status list — it's resolved
-    // per-row by isNewOrderStatus() right after.
-    //
-    // NOTE: this candidate set is capped at MAX_NOTIFY_PER_RUN BEFORE the
-    // per-row filter runs, so a store with more than that many long-stale,
-    // never-resolving non-COD-UNPAID orders (e.g. cash-at-store orders no one
-    // ever collects) could in theory crowd out genuinely new orders created
-    // after them. Not a concern at current volumes; revisit if it ever is.
-    const { data: newOrderCandidates, error: newErr } = await supabaseAdmin
+    const { data: candidates, error: newErr } = await supabaseAdmin
       .from('orders')
-      .select('id, platform, order_status, payment_method, platform_order_id, delivery_method')
+      .select(
+        'id, platform, order_status, payment_method, platform_order_id, delivery_method, total_amount, currency, paid_at, order_created_at, first_seen_at'
+      )
       .eq('store_id', store.id)
       .is('notified_new_at', null)
       .in('order_status', NEW_ORDER_CANDIDATE_RAW_STATUSES)
-      .order('order_created_at', { ascending: true })
-      .limit(MAX_NOTIFY_PER_RUN);
-
+      .order('order_created_at', { ascending: false, nullsFirst: true })
+      .limit(SWEEP_CANDIDATE_LIMIT);
     if (newErr) throw new Error(`load new-order candidates: ${newErr.message}`);
 
-    // The precise rule — same one getOrderTab() applies on the Orders page —
-    // narrows the superset down to orders that actually belong in New Orders.
-    // Everything filtered out here (non-COD UNPAID) is left with
-    // notified_new_at still null, so it's picked back up once its status or
-    // payment info actually changes.
-    const newOrders = (newOrderCandidates ?? []).filter((o) =>
-      isNewOrderStatus(o.platform, o.order_status, o.payment_method)
-    );
-
-    // Buyer-initiated cancellation requests: never notified, still in flight.
     const { data: cancelOrders, error: cancelErr } = await supabaseAdmin
       .from('orders')
       .select('id')
@@ -269,145 +262,128 @@ export async function notifyStore(store, options = {}) {
       .is('notified_cancel_at', null)
       .eq('order_status', 'IN_CANCEL')
       .eq('cancel_by', 'buyer')
-      .order('order_created_at', { ascending: true })
       .limit(MAX_NOTIFY_PER_RUN);
-
     if (cancelErr) throw new Error(`load cancel candidates: ${cancelErr.message}`);
 
-    // Instant website orders are split out of the batch and notified one by one.
-    const instantOrders = (newOrders ?? []).filter(
-      (o) => o.platform === 'website' && o.delivery_method === 'instant'
+    // Rows not (yet) in New Orders (e.g. non-COD UNPAID) are left untouched so
+    // they're reconsidered once paid.
+    const qualifying = (candidates ?? []).filter((o) =>
+      isNewOrderStatus(o.platform, o.order_status, o.payment_method)
     );
-    const newIds = (newOrders ?? [])
-      .filter((o) => !instantOrders.includes(o))
-      .map((o) => o.id);
     const cancelIds = (cancelOrders ?? []).map((o) => o.id);
 
-    if (instantOrders.length === 0 && newIds.length === 0 && cancelIds.length === 0) {
-      await logSyncComplete(logId, 'success', 'No orders to notify');
+    if (qualifying.length === 0 && cancelIds.length === 0) {
       return { storeId: store.id, sent: 0 };
     }
 
-    const storeName = store.shop_name || store.shop_id;
-
-    // Hidden store (stores.orders_hidden): no alerts. Read fresh rather than
-    // from `store`, because callers pass rows of different shapes and the
-    // website store row is cached across warm invocations — a toggle must
-    // take effect on the very next run. Treated exactly like "no devices":
-    // every candidate is still stamped below, so unhiding later doesn't
-    // replay a burst of alerts for orders that arrived while hidden.
+    // Read fresh (not from `store`): callers pass differently-shaped rows and a
+    // toggle must take effect on the very next run.
     const { data: visibility, error: visErr } = await supabaseAdmin
       .from('stores')
       .select('orders_hidden')
       .eq('id', store.id)
       .maybeSingle();
-
     if (visErr) throw new Error(`load store visibility: ${visErr.message}`);
-
     const ordersHidden = visibility?.orders_hidden === true;
 
-    // The user's devices, each with its own locale. Loaded once per store. If
-    // empty, we still stamp every candidate below (no sends) so a later opt-in
-    // doesn't replay history.
+    const now = Date.now();
+    const fresh = [];
+    const silentIds = [];
+    for (const o of qualifying) {
+      if (ordersHidden || now - orderReferenceMs(o) > NEW_ORDER_WINDOW_MS) silentIds.push(o.id);
+      else fresh.push(o);
+    }
+
+    logId = await logSyncStart(store.id, 'push');
+
+    // Silent stamps: hidden store, or order too old to be "new".
+    await claimOrders(silentIds, 'notified_new_at');
+
     let subs = [];
-    if (!ordersHidden) {
+    if (!ordersHidden && (fresh.length > 0 || cancelIds.length > 0)) {
       const { data: subscriptions, error: subErr } = await supabaseAdmin
         .from('push_subscriptions')
         .select('id, endpoint, p256dh, auth, locale')
         .eq('user_id', store.user_id);
-
       if (subErr) throw new Error(`load subscriptions: ${subErr.message}`);
-
       subs = subscriptions ?? [];
     }
 
-    // Stable per-run suffix so two DIFFERENT runs' notifications for the same
-    // store never collapse onto each other (they cover different orders), while
-    // a duplicate delivery of the SAME push still dedups on this tag.
-    const runStamp = Date.now();
-
-    let deliveredTotal = 0;
-    let failedTotal = 0;
-    let processed = 0;
+    const storeName = store.shop_name || store.shop_id;
+    let delivered = 0;
+    let failed = 0;
+    let sent = 0;
     const goneSubscriptionIds = new Set();
-    const summaryParts = [];
+    const accumulate = (r) => {
+      delivered += r.delivered;
+      failed += r.failed;
+      r.goneSubscriptionIds.forEach((id) => goneSubscriptionIds.add(id));
+    };
 
-    // INSTANT-DELIVERY ORDERS — one notification each. Stamped per order, and
-    // only once its send was attempted, so a deadline hit mid-loop leaves the
-    // rest NULL for the next run (still once-only).
-    for (const o of instantOrders) {
-      if (Date.now() >= deadline) break;
-      if (subs.length > 0) {
-        const r = await sendToSubscriptions(subs, (locale) =>
-          instantOrderPayload(storeName, o.platform_order_id, locale, `instant-${store.id}-${o.platform_order_id}`)
-        );
-        deliveredTotal += r.delivered;
-        failedTotal += r.failed;
-        r.goneSubscriptionIds.forEach((id) => goneSubscriptionIds.add(id));
+    // NEW ORDERS — claim first (exactly-once across concurrent paths), then send.
+    if (fresh.length > 0 && Date.now() < deadline) {
+      const won = await claimOrders(fresh.map((o) => o.id), 'notified_new_at');
+      const mine = fresh.filter((o) => won.has(o.id));
+
+      const itemsByOrder = new Map();
+      if (mine.length > 0 && subs.length > 0) {
+        const { data: itemRows, error: itemsErr } = await supabaseAdmin
+          .from('order_items')
+          .select('order_id, product_name, quantity')
+          .in('order_id', mine.map((o) => o.id));
+        if (itemsErr) console.error('[push] failed to load order items — using fallback body', itemsErr);
+        for (const row of itemRows ?? []) {
+          if (!itemsByOrder.has(row.order_id)) itemsByOrder.set(row.order_id, []);
+          itemsByOrder.get(row.order_id).push(row);
+        }
       }
-      await stampNotifiedBatch([o.id], 'notified_new_at');
-      processed += 1;
-      summaryParts.push(`instant order ${o.platform_order_id}`);
+
+      for (const o of mine) {
+        if (subs.length > 0) {
+          const instant = o.platform === 'website' && o.delivery_method === 'instant';
+          const payload = newOrderPayload(
+            storeName,
+            o,
+            itemsByOrder.get(o.id),
+            instant,
+            `order-${store.id}-${o.platform_order_id}`
+          );
+          accumulate(await sendToSubscriptions(subs, () => payload));
+        }
+        sent += 1;
+      }
     }
 
-    // NEW ORDERS — one notification.
-    if (newIds.length > 0 && Date.now() < deadline) {
-      if (subs.length > 0) {
-        const r = await sendToSubscriptions(subs, (locale) =>
-          newOrderPayload(storeName, newIds.length, locale, `new-orders-${store.id}-${runStamp}`)
-        );
-        deliveredTotal += r.delivered;
-        failedTotal += r.failed;
-        r.goneSubscriptionIds.forEach((id) => goneSubscriptionIds.add(id));
-      }
-      // Stamp the whole batch regardless of delivery / absence of devices.
-      await stampNotifiedBatch(newIds, 'notified_new_at');
-      processed += newIds.length;
-      summaryParts.push(`${newIds.length} new order(s)`);
-    }
-
-    // CANCELLATION REQUESTS — one notification.
+    // CANCELLATION REQUESTS — one batched notification.
     if (cancelIds.length > 0 && Date.now() < deadline) {
-      if (subs.length > 0) {
-        const r = await sendToSubscriptions(subs, (locale) =>
-          cancelPayload(storeName, cancelIds.length, locale, `cancel-${store.id}-${runStamp}`)
-        );
-        deliveredTotal += r.delivered;
-        failedTotal += r.failed;
-        r.goneSubscriptionIds.forEach((id) => goneSubscriptionIds.add(id));
+      const won = await claimOrders(cancelIds, 'notified_cancel_at');
+      if (won.size > 0) {
+        if (!ordersHidden && subs.length > 0) {
+          accumulate(
+            await sendToSubscriptions(subs, (locale) =>
+              cancelPayload(storeName, won.size, locale, `cancel-${store.id}-${Date.now()}`)
+            )
+          );
+        }
+        sent += won.size;
       }
-      await stampNotifiedBatch(cancelIds, 'notified_cancel_at');
-      processed += cancelIds.length;
-      summaryParts.push(`${cancelIds.length} cancellation(s)`);
     }
 
-    // Purge dead endpoints once, after both batches.
     await deleteSubscriptions(goneSubscriptionIds);
 
-    if (summaryParts.length === 0) {
-      // Deadline hit before either batch could run — leave markers NULL so the
-      // orders are retried (still once-only) next run.
-      await logSyncComplete(logId, 'success', 'No time budget to notify this run');
-      return { storeId: store.id, sent: 0 };
-    }
-
     const summary =
-      `${summaryParts.join(', ')} to ${subs.length} device(s)` +
-      (ordersHidden ? ' (store orders hidden — stamped, not sent)' : '') +
-      ': ' +
-      `${deliveredTotal} delivered, ${failedTotal} failed` +
+      `${sent} notified to ${subs.length} device(s), ${silentIds.length} stamped silently` +
+      (ordersHidden ? ' (store orders hidden)' : '') +
+      `: ${delivered} delivered, ${failed} failed` +
       (goneSubscriptionIds.size ? `, ${goneSubscriptionIds.size} expired removed` : '');
-
-    // Delivery failures are a warning-level result, not a hard error, so the
-    // store's sync isn't marked failed — but they're never silent.
-    await logSyncComplete(logId, failedTotal > 0 ? 'warning' : 'success', summary);
+    await logSyncComplete(logId, failed > 0 ? 'warning' : 'success', summary);
     console.log(`[push] [${store.id}] ${summary}`);
 
-    return { storeId: store.id, sent: processed, delivered: deliveredTotal, failed: failedTotal };
+    return { storeId: store.id, sent, delivered, failed };
   } catch (err) {
-    await logSyncComplete(logId, 'error', err.message);
+    if (logId) await logSyncComplete(logId, 'error', err.message);
     console.error(`[push] [${store.id}] notify failed`, err);
-    // Swallow — a push failure must never break the store's order/product sync.
+    // Swallow — a push failure must never break the caller's sync/ingest.
     return { storeId: store.id, sent: 0, error: err.message };
   }
 }

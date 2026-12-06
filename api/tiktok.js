@@ -17,6 +17,7 @@ import {
   getTikTokCancelOptions,
   decideTikTokBuyerCancel,
 } from './_lib/tiktokFulfil.js';
+import { handleTikTokWebhook } from './_lib/tiktokWebhook.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 import {
   isBigSellerStore,
@@ -39,7 +40,15 @@ import {
 // _lib/tiktokFulfil.js — no new functions, the project is at the cap.
 export const config = { maxDuration: 60 };
 
-export default withCors(handler);
+const corsHandler = withCors(handler);
+
+// ?action=webhook is server-to-server (TikTok -> us): it must read the raw
+// request stream before anything else, and needs no CORS, so it is dispatched
+// BEFORE the CORS wrapper.
+export default function entry(req, res) {
+  if (req.query?.action === 'webhook') return handleTikTokWebhook(req, res);
+  return corsHandler(req, res);
+}
 
 function handler(req, res) {
   const { action } = req.query;
@@ -56,7 +65,7 @@ function handler(req, res) {
   if (action === 'bigseller-awb') return handleBigSellerAwb(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest or bigseller-awb',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb or webhook',
   });
 }
 
