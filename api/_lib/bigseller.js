@@ -190,8 +190,20 @@ export async function handleBigSellerIngest(req, res) {
     const printedInBigSeller = [];
     const newCandidate = valid.some((v) => NEW_ORDER_CANDIDATE_RAW_STATUSES.includes(v.row.order_status));
 
-    for (let i = 0; i < valid.length; i += UPSERT_CHUNK) {
-      const chunk = valid.slice(i, i + UPSERT_CHUNK);
+    // order_created_at is the column every sales figure buckets on. It comes
+    // only from BigSeller's orderCreateTime (never now()). A row without a
+    // usable one is upserted WITHOUT that key, so it can't blank out a good
+    // stored date; rows with one overwrite it, so a Full resync corrects old rows.
+    const dated = valid.filter((v) => v.row.order_created_at);
+    const undated = valid.filter((v) => !v.row.order_created_at);
+    for (const v of undated) delete v.row.order_created_at;
+    if (undated.length) console.warn(`[bigseller] ${undated.length} order(s) without orderCreateTime — date left untouched`);
+    const batches = [];
+    for (const group of [dated, undated]) {
+      for (let i = 0; i < group.length; i += UPSERT_CHUNK) batches.push(group.slice(i, i + UPSERT_CHUNK));
+    }
+
+    for (const chunk of batches) {
       const { data: saved, error } = await supabaseAdmin
         .from('orders')
         .upsert(
