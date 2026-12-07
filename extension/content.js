@@ -36,6 +36,9 @@
     warehouseIdList: null, waveSearchType: null,
   };
 
+  const NOT_LOGGED_IN = (msg) =>
+    msg ? `BigSeller: ${msg} — not logged in? Refresh the BigSeller tab and log in` : 'BigSeller not logged in — refresh the BigSeller tab and log in';
+
   async function call(path, init) {
     const res = await fetch(API + path, {
       credentials: 'same-origin',
@@ -50,7 +53,7 @@
     } catch {
       throw new Error('BigSeller did not return JSON — are you logged in?');
     }
-    if (json.code !== 0) throw new Error(`BigSeller error on ${path.split('?')[0]}: ${json.msg || json.code}`);
+    if (!json || json.code !== 0) throw new Error(NOT_LOGGED_IN(json?.msg));
     return json.data;
   }
 
@@ -80,7 +83,11 @@
         body: JSON.stringify(body),
       });
       const page = data?.page;
-      const pageRows = page?.rows ?? [];
+      // No page object = session expired / not logged in. A genuinely empty
+      // tab still returns a page, with null or [] rows.
+      if (!page || typeof page !== 'object') throw new Error(NOT_LOGGED_IN());
+      if (page.rows != null && !Array.isArray(page.rows)) throw new Error('BigSeller returned an unexpected order list shape');
+      const pageRows = page.rows ?? [];
       let allOld = pageRows.length > 0;
       for (const r of pageRows) {
         // Shipped tab is sorted by ship time; a row with no time is kept and
@@ -90,7 +97,7 @@
         allOld = false;
         rows.push(r);
       }
-      if (!page || pageNo >= (page.totalPage || 1)) break;
+      if (pageNo >= (page.totalPage || 1)) break;
       if (cutoff && allOld) break;
       if (pageNo === pageCap) truncated = true;
       else await sleep(250);
