@@ -1410,7 +1410,8 @@ export default function Orders() {
   const [searchParams, setSearchParams] = useSearchParams()
   const [activeTab, setActiveTabState] = useState(() => getInitialTab(searchParams))
   const [platformFilter, setPlatformFilter] = useState(ALL_FILTER)
-  const [search, setSearch] = useState('')
+  // ?q= pre-fills the search box — the deep link a new-order push opens.
+  const [search, setSearch] = useState(() => searchParams.get('q') ?? '')
   const [selectedOrder, setSelectedOrder] = useState(null)
   const [previewImage, setPreviewImage] = useState(null)
   const [selectionMode, setSelectionMode] = useState(false)

@@ -36,6 +36,9 @@
     warehouseIdList: null, waveSearchType: null,
   };
 
+  const NOT_LOGGED_IN = (msg) =>
+    msg ? `BigSeller: ${msg} — not logged in? Refresh the BigSeller tab and log in` : 'BigSeller not logged in — refresh the BigSeller tab and log in';
+
   async function call(path, init) {
     const res = await fetch(API + path, {
       credentials: 'same-origin',
@@ -50,7 +53,7 @@
     } catch {
       throw new Error('BigSeller did not return JSON — are you logged in?');
     }
-    if (json.code !== 0) throw new Error(`BigSeller error on ${path.split('?')[0]}: ${json.msg || json.code}`);
+    if (!json || json.code !== 0) throw new Error(NOT_LOGGED_IN(json?.msg));
     return json.data;
   }
 
@@ -60,21 +63,46 @@
     body: new URLSearchParams(obj).toString(),
   });
 
-  // All pages of one tab, optionally narrowed to a shop by BigSeller itself.
-  async function listOrders({ status, packState, shopId }) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+  // Pages of one tab, narrowed to a shop by BigSeller itself. `maxAgeDays`
+  // (shipped tab) stops paging once the list, sorted newest-first by `orderBy`,
+  // is older than the cutoff, so the whole history isn't pulled every cycle.
+  // Returns { rows, truncated }: truncated = stopped at the page cap with more
+  // pages left, so the caller must not conclude "order X isn't in this tab".
+  async function listOrders({ status, packState, orderBy, shopId, maxAgeDays, maxPages }) {
+    const cutoff = maxAgeDays ? Date.now() - maxAgeDays * 86400000 : null;
+    const pageCap = maxPages || 20;
     const rows = [];
-    for (let pageNo = 1; pageNo <= 20; pageNo++) {
-      const body = { ...LIST_TEMPLATE, status, packState, pageNo, shopId: shopId ? Number(shopId) : null };
+    let truncated = false;
+    for (let pageNo = 1; pageNo <= pageCap; pageNo++) {
+      const body = { ...LIST_TEMPLATE, status, packState, orderBy, pageNo, shopId: shopId ? Number(shopId) : null };
       const data = await call('/order/v2/new/pageList.json', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json;charset=UTF-8' },
         body: JSON.stringify(body),
       });
       const page = data?.page;
-      rows.push(...(page?.rows ?? []));
-      if (!page || pageNo >= (page.totalPage || 1)) break;
+      // No page object = session expired / not logged in. A genuinely empty
+      // tab still returns a page, with null or [] rows.
+      if (!page || typeof page !== 'object') throw new Error(NOT_LOGGED_IN());
+      if (page.rows != null && !Array.isArray(page.rows)) throw new Error('BigSeller returned an unexpected order list shape');
+      const pageRows = page.rows ?? [];
+      let allOld = pageRows.length > 0;
+      for (const r of pageRows) {
+        // Shipped tab is sorted by ship time; a row with no time is kept and
+        // never ends the paging.
+        const at = cutoff ? Number(r.shippedTime ?? r.finalActionTime) || null : null;
+        if (at !== null && at < cutoff) continue;
+        allOld = false;
+        rows.push(r);
+      }
+      if (pageNo >= (page.totalPage || 1)) break;
+      if (cutoff && allOld) break;
+      if (pageNo === pageCap) truncated = true;
+      else await sleep(250);
     }
-    return rows;
+    return { rows, truncated };
   }
 
   // Starts BigSeller's label job and waits for the PDF's temporary URL.

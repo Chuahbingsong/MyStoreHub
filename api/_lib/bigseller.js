@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { trimJntPdf } from './jntLabel.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { AWB_BUCKET, awbStoragePath, readCachedAwbPdf, CACHE_BLOCKED_STATUSES } from './awbCache.js';
 import { notifyStore } from './pushNotify.js';
@@ -29,6 +30,10 @@ const UPSERT_CHUNK = 100;
 // cycle. Small on purpose: each is a request to BigSeller from the user's tab.
 const MAX_LABELS_PER_CYCLE = 5;
 const MAX_CONFIRMS_PER_CYCLE = 10;
+// Statuses where MyStore Hub still offers the seller something to do; used to
+// tell the extension which open orders no BigSeller tab returned.
+const OPEN_STATUSES = ['AWAITING_SHIPMENT', 'PARTIALLY_SHIPPING', 'AWAITING_COLLECTION'];
+const MAX_OPEN_IDS = 1000;
 
 export function isBigSellerStore(store) {
   return store?.ingest_source === BIGSELLER_SOURCE;
@@ -88,9 +93,16 @@ const money = (v) => {
   const n = Number(v);
   return Number.isFinite(n) ? n : null;
 };
-const isoFromMs = (v) => {
+// BigSeller's epoch fields (orderCreateTime, payTime, ...) are Malaysia local
+// time (UTC+8) encoded as if it were UTC, so they read 8 hours too late: the
+// order shown as "06 Dec 13:24" really happened at 13:24 KL = 05:24 UTC.
+// Confirmed against order 17357246772. This is the ONLY place a BigSeller epoch
+// becomes a timestamp — every stored time field must go through it, otherwise
+// evening orders land on the wrong Kuala Lumpur day in the sales report.
+const BIGSELLER_EPOCH_SKEW_MS = 8 * 3600 * 1000;
+const isoFromBigSellerMs = (v) => {
   const n = Number(v);
-  return Number.isFinite(n) && n > 0 ? new Date(n).toISOString() : null;
+  return Number.isFinite(n) && n > 0 ? new Date(n - BIGSELLER_EPOCH_SKEW_MS).toISOString() : null;
 };
 
 // One compact order as the extension sends it (the extension drops the fee
@@ -99,7 +111,9 @@ const isoFromMs = (v) => {
 //
 // EVERY key is present on EVERY row: a batch upsert NULLs a key that is
 // missing from some rows, so "leave untouched" can only be done by omitting
-// the column from all rows (shipped_at, awb_*, tiktok_cancel_* are omitted).
+// the column from all rows (shipped_at, awb_* are omitted). The buyer-cancel
+// columns ARE sent on every row (null when not cancelling) so a request that
+// BigSeller no longer lists under In Cancel clears itself.
 export function mapOrder(storeId, o) {
   const id = String(o?.platform_order_id ?? '');
   const status = String(o?.status ?? '');
@@ -121,9 +135,15 @@ export function mapOrder(storeId, o) {
     courier_name: text(o.courier, 120),
     tracking_number: text(o.tracking_no, 80),
     package_number: text(o.package_no, 80),
-    order_created_at: isoFromMs(o.created_ms),
-    paid_at: isoFromMs(o.paid_ms),
+    order_created_at: isoFromBigSellerMs(o.created_ms),
+    paid_at: isoFromBigSellerMs(o.paid_ms),
     bigseller_order_id: text(o.bigseller_id, 30),
+    // The extension sets `cancel` for rows in BigSeller's "In Cancel" tab.
+    // BigSeller doesn't expose TikTok's cancel id / deadline there.
+    tiktok_cancel_state: o.cancel === true ? 'awaiting_seller' : null,
+    tiktok_cancel_deadline: null,
+    tiktok_cancel_id: null,
+    buyer_cancel_reason: o.cancel === true ? text(o.cancel_reason) : null,
     synced_at: new Date().toISOString(),
   };
 }
@@ -178,8 +198,20 @@ export async function handleBigSellerIngest(req, res) {
     const printedInBigSeller = [];
     const newCandidate = valid.some((v) => NEW_ORDER_CANDIDATE_RAW_STATUSES.includes(v.row.order_status));
 
-    for (let i = 0; i < valid.length; i += UPSERT_CHUNK) {
-      const chunk = valid.slice(i, i + UPSERT_CHUNK);
+    // order_created_at is the column every sales figure buckets on. It comes
+    // only from BigSeller's orderCreateTime (never now()). A row without a
+    // usable one is upserted WITHOUT that key, so it can't blank out a good
+    // stored date; rows with one overwrite it, so a Full resync corrects old rows.
+    const dated = valid.filter((v) => v.row.order_created_at);
+    const undated = valid.filter((v) => !v.row.order_created_at);
+    for (const v of undated) delete v.row.order_created_at;
+    if (undated.length) console.warn(`[bigseller] ${undated.length} order(s) without orderCreateTime — date left untouched`);
+    const batches = [];
+    for (const group of [dated, undated]) {
+      for (let i = 0; i < group.length; i += UPSERT_CHUNK) batches.push(group.slice(i, i + UPSERT_CHUNK));
+    }
+
+    for (const chunk of batches) {
       const { data: saved, error } = await supabaseAdmin
         .from('orders')
         .upsert(
@@ -247,7 +279,7 @@ export async function handleBigSellerIngest(req, res) {
     await supabaseAdmin.from('stores').update({ ingest_last_push_at: new Date().toISOString() }).eq('id', store.id);
 
     // --- what the extension should do next ---
-    const [labelsRes, confirmRes] = await Promise.all([
+    const [labelsRes, confirmRes, openRes] = await Promise.all([
       supabaseAdmin
         .from('orders')
         .select('platform_order_id, bigseller_order_id, tracking_number, awb_cached_path, bigseller_label_tracking_no')
@@ -265,7 +297,14 @@ export async function handleBigSellerIngest(req, res) {
         .not('bigseller_order_id', 'is', null)
         .not('bigseller_print_batch_no', 'is', null)
         .limit(MAX_CONFIRMS_PER_CYCLE),
+      supabaseAdmin
+        .from('orders')
+        .select('platform_order_id')
+        .eq('store_id', store.id)
+        .or(`order_status.in.(${OPEN_STATUSES.join(',')}),tiktok_cancel_state.not.is.null`)
+        .limit(MAX_OPEN_IDS),
     ]);
+    if (openRes.error) console.error('[bigseller] open-order lookup failed', openRes.error);
 
     const needLabel = (labelsRes.data ?? [])
       .filter((o) => !o.awb_cached_path || o.bigseller_label_tracking_no !== o.tracking_number)
@@ -304,6 +343,8 @@ export async function handleBigSellerIngest(req, res) {
       invalid,
       need_label: needLabel,
       confirm_print: confirmPrint,
+      // null (not []) when the lookup failed, so the extension skips its check.
+      open_order_ids: openRes.error || (openRes.data?.length ?? 0) >= MAX_OPEN_IDS ? null : openRes.data.map((o) => o.platform_order_id),
     });
   } catch (err) {
     console.error('[bigseller] ingest failed', err);
@@ -385,7 +426,7 @@ export async function fetchBigSellerLabels(store, orderSns) {
   const sns = orderSns.map(String);
   const { data, error } = await supabaseAdmin
     .from('orders')
-    .select('platform_order_id, order_status, tracking_number, awb_cached_path, bigseller_label_tracking_no')
+    .select('platform_order_id, order_status, tracking_number, courier_name, awb_cached_path, bigseller_label_tracking_no')
     .eq('store_id', store.id)
     .in('platform_order_id', sns);
   if (error) throw new Error(`Could not read orders: ${error.message}`);
@@ -415,7 +456,7 @@ export async function fetchBigSellerLabels(store, orderSns) {
       const pdf = await readCachedAwbPdf(o.awb_cached_path);
       if (!pdf) failed.push({ order_sn: sn, reason: 'Stored label could not be read' });
       else {
-        pdfs.push(pdf);
+        pdfs.push(await trimJntPdf(pdf, o.courier_name));
         printedOrderSns.push(sn);
       }
     }

@@ -8,5 +8,8 @@ print a label **from MyStore Hub**, it marks that order printed in BigSeller (`c
 Load: chrome://extensions → Developer mode → Load unpacked → this folder. Then open the
 extension's options, paste the ingest token (`BIGSELLER_INGEST_TOKEN`), and reload the BigSeller tab.
 
-Adding more BigSeller tabs (shipped / completed …): add `{ status, packState }` entries to `TABS`
-in `background.js`, copied from BigSeller's own `pageList.json` request for that tab.
+Tabs synced (see `TABS` in `background.js`): New Orders, In Process, To Pickup, Shipped (last 14 days),
+In Cancel. Each order's status comes from the row's `platformState`; rows in In Cancel are flagged as
+buyer cancel requests (read-only in MyStore Hub). Labels are fetched only for In Process / To Pickup.
+Open orders that appear in none of the tabs are reported in the status line, never changed.
+To add a tab, copy `status` / `packState` / `orderBy` from BigSeller's own `pageList.json` request.

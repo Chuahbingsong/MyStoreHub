@@ -1,5 +1,6 @@
 import { PDFDocument } from 'pdf-lib';
 import { LAZADA_APP_KEY, generateSign, getValidLazadaToken } from './lazada.js';
+import { trimJntPdf, isJntCourier } from './jntLabel.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { COUNTRY_GATEWAYS, loadShopCredentials, collapseStatuses, lazadaCancelFields } from './lazadaSync.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
@@ -516,6 +517,9 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
 
     const skipped = [];
     const packagesByOrder = new Map();
+    // Packages whose shipment_provider is J&T: fetched one at a time so their
+    // PDF maps 1:1 to the package and page 1 can be kept.
+    const jntPackages = new Set();
     for (const sn of orderSns.map(String)) {
       const items = itemsByOrder.get(sn);
       if (!items || items.length === 0) {
@@ -533,6 +537,9 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
         continue;
       }
       packagesByOrder.set(sn, packages);
+      for (const item of items) {
+        if (item.package_id && isJntCourier(item.shipment_provider)) jntPackages.add(item.package_id);
+      }
     }
 
     // 2. Labels, 20 packages at a time, in the caller's order.
@@ -542,14 +549,29 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
     // Each entry remembers which packages it covers, so a single-package PDF
     // can be dropped below if its order did not fully print.
     const pieces = [];
+    const trimBatch = (pdf, batch) => (batch.length === 1 && jntPackages.has(batch[0]) ? trimJntPdf(pdf, 'J&T') : pdf);
 
-    for (const batch of chunk(allPackages, LABEL_BATCH_SIZE)) {
+    // Same order as before, but each J&T package becomes its own batch of one
+    // (a mixed PDF gives no page-to-package mapping to trim against).
+    const batches = [];
+    let run = [];
+    for (const p of allPackages) {
+      if (jntPackages.has(p)) {
+        batches.push(...chunk(run, LABEL_BATCH_SIZE), [p]);
+        run = [];
+      } else {
+        run.push(p);
+      }
+    }
+    batches.push(...chunk(run, LABEL_BATCH_SIZE));
+
+    for (const batch of batches) {
       if (Date.now() >= deadline) {
         for (const p of batch) packageErrors.set(p, 'Ran out of time this run — print again to continue');
         continue;
       }
       try {
-        pieces.push({ pdf: await fetchLabelPdf(ctx, batch), packages: batch });
+        pieces.push({ pdf: await trimBatch(await fetchLabelPdf(ctx, batch), batch), packages: batch });
         batch.forEach((p) => printedPackages.add(p));
       } catch (err) {
         if (batch.length === 1) {
@@ -559,7 +581,7 @@ export async function fetchLazadaLabels(store, orderSns, { deadline = Infinity }
         console.error(`[lazada-fulfil] label batch of ${batch.length} failed (${err.message}); retrying one package at a time`);
         for (const p of batch) {
           try {
-            pieces.push({ pdf: await fetchLabelPdf(ctx, [p]), packages: [p] });
+            pieces.push({ pdf: await trimBatch(await fetchLabelPdf(ctx, [p]), [p]), packages: [p] });
             printedPackages.add(p);
           } catch (single) {
             packageErrors.set(p, single.message);

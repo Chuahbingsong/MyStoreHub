@@ -1,7 +1,7 @@
 import { supabaseAdmin } from '../_lib/supabaseAdmin.js';
 import { withCors } from '../_lib/cors.js';
 import { cacheEligibility } from '../_lib/awbCache.js';
-import { fetchCachedPdfs, mergePdfBuffers, sortForMerge } from '../_lib/awbMerge.js';
+import { fetchCachedPdfs, mergePdfBuffers, sortForMerge, trimJntForOrders } from '../_lib/awbMerge.js';
 import { printAllUnprinted } from '../_lib/awbPrintAll.js';
 
 // Merging a large backlog is far heavier than a single label, and Hobby's
@@ -220,7 +220,10 @@ async function handler(req, res) {
     if (allPrinted) {
       fastPathAttempted = true;
       const attemptStart = Date.now();
-      const reprintBuffer = await tryReprintDownload(freshStore, order_sn_list);
+      const reprintRaw = await tryReprintDownload(freshStore, order_sn_list);
+      const reprintBuffer = reprintRaw
+        ? await trimJntForOrders(reprintRaw, order_sn_list.map((sn) => ordersByOrderSn?.[sn]?.courier_name))
+        : reprintRaw;
       const attemptMs = Date.now() - attemptStart;
 
       if (reprintBuffer) {
@@ -306,7 +309,10 @@ async function handler(req, res) {
     let documents = [];
     const downloadDone = perf.start('download_shipping_document');
     try {
-      const pdfBuffer = await downloadShippingDocument(freshStore, ready);
+      const pdfBuffer = await trimJntForOrders(
+        await downloadShippingDocument(freshStore, ready),
+        ready.map((sn) => ordersByOrderSn?.[sn]?.courier_name)
+      );
       downloadDone();
       documents = [
         {
@@ -326,7 +332,14 @@ async function handler(req, res) {
       const perOrder = await downloadOnePerOrder(freshStore, ready);
       if (perOrder.documents.length === 0) throw err;
 
-      documents = perOrder.documents;
+      documents = await Promise.all(
+        perOrder.documents.map(async (doc) => {
+          const trimmed = await trimJntForOrders(Buffer.from(doc.pdf_base64, 'base64'), [
+            ordersByOrderSn?.[doc.order_sn_list[0]]?.courier_name,
+          ]);
+          return { ...doc, pdf_base64: trimmed.toString('base64') };
+        })
+      );
       failed.push(...perOrder.failed);
     }
 
