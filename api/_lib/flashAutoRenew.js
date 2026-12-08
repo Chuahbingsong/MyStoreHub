@@ -51,12 +51,10 @@ const SESSION_STATUS_DELETED = 0;
 
 const PUSH_COPY = {
   en: {
-    ok: (n) => (n === 1 ? 'Auto-renewed 1 flash deal' : `Auto-renewed ${n} flash deals`),
     fail: (n) => (n === 1 ? 'Auto-renew failed for 1 flash deal' : `Auto-renew failed for ${n} flash deals`),
     paused: (n) => `Auto-renew paused after ${n} failures`,
   },
   'zh-CN': {
-    ok: (n) => `已自动续期 ${n} 个限时抢购`,
     fail: (n) => `${n} 个限时抢购自动续期失败`,
     paused: (n) => `连续 ${n} 次失败，自动续期已暂停`,
   },
@@ -160,18 +158,19 @@ async function updateRule(storeId, patch) {
   if (error) console.error('[flash-renew] failed to update rule', storeId, error);
 }
 
+// Push only when a run needs attention. A clean success stays quiet: it
+// still shows in the detail sheet's last-run line and the session badge.
 async function notify(store, outcome, failures) {
+  if (outcome === 'success') return;
   const name = store.shop_name ?? 'Shopee store';
-  const ok = outcome === 'success';
-  const paused = !ok && failures >= MAX_CONSECUTIVE_FAILURES;
+  const paused = failures >= MAX_CONSECUTIVE_FAILURES;
   await sendStorePush(store, (locale) => {
     const copy = pushCopy(locale);
     return {
-      title: ok ? copy.ok(1) : paused ? copy.paused(failures) : copy.fail(1),
+      title: paused ? copy.paused(failures) : copy.fail(1),
       body: `Shopee · ${name}`,
       url: '/flash-deals',
-      // Separate tags so a failure never silently replaces a success banner.
-      tag: `flash-renew-${ok ? 'ok' : 'fail'}-${store.id}`,
+      tag: `flash-renew-fail-${store.id}`,
     };
   });
 }
