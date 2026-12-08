@@ -12,3 +12,6 @@ Thumbs.db
 .env*
 
 bigseller-samples.txt
+
+# Supabase migration credentials
+migration.env
