@@ -267,7 +267,7 @@ export default {
     title: '限时秒杀',
     subtitle: 'Shopee 限时秒杀场次',
     monitoringNote:
-      '仅作监控之用。这些时段由 BigSeller 创建和填充 —— MyStore Hub 只负责读取，让你在一处查看价格、配额和时间安排。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
+      '为店铺开启自动续期后，MyStore Hub 会复制该店铺最新的场次，保持未来 24 小时的时段都已预订，无需再用 BigSeller。也可以用"复制"手动预订时段。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
     copyDisabledHint: '复制功能即将推出 —— 有待 8 月 2 日时段归属测试结果',
     tabs: {
       ongoing: '进行中',

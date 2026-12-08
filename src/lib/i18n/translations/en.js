@@ -293,7 +293,7 @@ export default {
     title: 'Flash Deals',
     subtitle: 'Shopee flash sale sessions',
     monitoringNote:
-      "Monitoring only. BigSeller creates and fills these slots — MyStore Hub reads them so you can watch prices, quotas and timing in one place. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
+      "Turn on Auto-renew for a store and MyStore Hub keeps its next 24 hours of slots booked by copying its newest session, so BigSeller isn't needed for this. Copy books a slot by hand. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
     copyDisabledHint: 'Copy is coming soon — pending the 2 Aug slot-ownership test',
     // Tab labels. The tab KEYS (ongoing/upcoming/expired) are stable and come
     // from liveState(); only these labels change with the locale.
