@@ -1631,19 +1631,24 @@ export default function FlashDeals() {
   // The cron writes sessions created elsewhere (Seller Centre, BigSeller) every
   // ~10 min. Without this the page showed only what existed when it mounted —
   // and the installed app resumes from the background without remounting.
+  // So reload quietly when the app comes back into view: sessions only (plus
+  // the small auto-renew state), and variants only for an open detail sheet.
   useEffect(() => {
-    const refresh = () => {
+    const refresh = async () => {
       if (document.visibilityState !== 'visible') return
       fetchAll({ quiet: true })
       fetchRenewState()
+      if (!openSaleId) return
+      const { data, error } = await selectAllPaged('flashDeals.items', (from, to) =>
+        supabase.from('flash_sale_items').select(ITEM_SELECT).eq('flash_sale_row_id', openSaleId).range(from, to)
+      )
+      // On failure keep the variants already on screen.
+      if (error) return console.error('[flash-deals] item reload failed', error)
+      setItemsBySale((prev) => ({ ...prev, [openSaleId]: data ?? [] }))
     }
-    const id = setInterval(refresh, 5 * 60_000)
     document.addEventListener('visibilitychange', refresh)
-    return () => {
-      clearInterval(id)
-      document.removeEventListener('visibilitychange', refresh)
-    }
-  }, [fetchAll, fetchRenewState])
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [fetchAll, fetchRenewState, openSaleId])
 
   // Lazy-load variants for whichever session needs them — the inline expander,
   // the detail sheet, or the copy preview all share one cache keyed on session
