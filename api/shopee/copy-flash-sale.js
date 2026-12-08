@@ -2,6 +2,7 @@ import { supabaseAdmin } from '../_lib/supabaseAdmin.js';
 import { acquireSyncLock, logSyncStart, logSyncComplete } from '../_lib/shopeeSync.js';
 import {
   copyFlashSale,
+  describeCopyResult,
   COPY_ENABLED,
   COPY_WINDOW_MS,
   COPY_MAX_PER_WINDOW,
@@ -146,16 +147,7 @@ async function handler(req, res) {
     // 'partial' and 'unverified' are logged as errors, not successes — a copy
     // that didn't fully land must stay visible in sync_logs.
     const logStatus = result.status === 'success' ? 'success' : 'error';
-    const detail =
-      result.status === 'success'
-        ? `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.persistedCount}/${result.sentCount} models`
-        : `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.status.toUpperCase()} — ` +
-          `${result.persistedCount ?? '?'}/${result.sentCount} models` +
-          (result.missing?.length ? `; missing ${result.missing.map((m) => m.key).join(', ')}` : '') +
-          (result.priceMismatches?.length ? `; price drift on ${result.priceMismatches.length}` : '') +
-          (result.rejected?.length ? `; rejected ${result.rejected.length}` : '') +
-          (result.addError ? `; add error: ${result.addError}` : '') +
-          (result.readBackError ? `; read-back error: ${result.readBackError}` : '');
+    const detail = describeCopyResult(result);
 
     await logSyncComplete(logId, logStatus, detail);
 

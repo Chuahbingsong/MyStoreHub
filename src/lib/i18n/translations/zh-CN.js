@@ -340,9 +340,25 @@ export default {
     },
     autoRenew: {
       short: '自动续期',
-      title: '自动续期此时段',
-      previewBadge: '预览',
-      notActive: '尚未启用 —— 此开关目前不起作用。',
+      title: '自动续期 {{store}}',
+      description:
+        '用此店铺最新的场次（相同规格和价格）保持未来 24 小时的 Shopee 时段都已预订。每次同步最多预订一个时段。',
+      lastRun: '上次运行 {{when}} ·',
+      neverRun: '尚未运行',
+      paused: '连续 {{count}} 次失败，已暂停。关闭后再打开即可恢复。',
+      sessionRenewed: '此场次由自动续期创建于 {{when}} ·',
+      badge: '自动续期于 {{when}} · {{status}}',
+      onToast: '已为 {{store}} 开启自动续期',
+      offToast: '已为 {{store}} 关闭自动续期',
+      saveFailed: '无法保存自动续期设置。',
+      status: {
+        pending: '进行中',
+        success: '成功',
+        partial: '部分成功',
+        unverified: '未验证',
+        rejected: 'Shopee 已拒绝',
+        error: '错误',
+      },
     },
     modelStatus: {
       disabled: '已停用',

@@ -375,3 +375,26 @@ export async function notifyStore(store, options = {}) {
     return { storeId: store.id, sent: 0, error: err.message };
   }
 }
+
+/**
+ * One notification to every device of the store owner, outside the new-order
+ * flow (auto-renew uses it). makePayload(locale) returns { title, body, url,
+ * tag }. Never throws; dead subscriptions are cleaned up like notifyStore does.
+ */
+export async function sendStorePush(store, makePayload) {
+  if (!ensureVapidConfigured()) return { sent: 0, skipped: 'vapid-not-configured' };
+  try {
+    const { data: subscriptions, error } = await supabaseAdmin
+      .from('push_subscriptions')
+      .select('id, endpoint, p256dh, auth, locale')
+      .eq('user_id', store.user_id);
+    if (error) throw new Error(`load subscriptions: ${error.message}`);
+    if (!subscriptions?.length) return { sent: 0 };
+    const { goneSubscriptionIds, delivered } = await sendToSubscriptions(subscriptions, makePayload);
+    await deleteSubscriptions(goneSubscriptionIds);
+    return { sent: delivered };
+  } catch (err) {
+    console.error('[push] sendStorePush failed for store', store.id, err);
+    return { sent: 0, error: err.message };
+  }
+}

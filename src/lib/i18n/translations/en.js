@@ -371,9 +371,25 @@ export default {
     },
     autoRenew: {
       short: 'Auto-renew',
-      title: 'Auto-renew this slot',
-      previewBadge: 'Preview',
-      notActive: 'Not active yet — this toggle does nothing so far.',
+      title: 'Auto-renew {{store}}',
+      description:
+        "Keeps the next 24 hours of Shopee slots booked with this store's newest session (same variants and prices). Books one slot per sync run.",
+      lastRun: 'Last run {{when}} ·',
+      neverRun: 'Not run yet',
+      paused: 'Paused after {{count}} failures in a row. Switch off and on again to resume.',
+      sessionRenewed: 'This session was created by auto-renew {{when}} ·',
+      badge: 'Auto-renewed {{when}} · {{status}}',
+      onToast: 'Auto-renew on for {{store}}',
+      offToast: 'Auto-renew off for {{store}}',
+      saveFailed: 'Could not save the auto-renew setting.',
+      status: {
+        pending: 'In progress',
+        success: 'Success',
+        partial: 'Partial',
+        unverified: 'Unverified',
+        rejected: 'Rejected by Shopee',
+        error: 'Error',
+      },
     },
     // Shopee's per-variant status enum (MODEL_STATUS), keyed by stable key.
     modelStatus: {

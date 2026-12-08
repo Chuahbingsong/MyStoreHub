@@ -3,6 +3,7 @@ import { syncStoreOrders, syncStoreProducts, logSyncStart, logSyncComplete } fro
 import { autoPackStore } from '../_lib/autoPack.js';
 import { autoBoostStore } from '../_lib/autoBoost.js';
 import { syncStoreFlashSales } from '../_lib/flashSaleSync.js';
+import { autoRenewStore } from '../_lib/flashAutoRenew.js';
 import { notifyStore } from '../_lib/pushNotify.js';
 import { getValidTikTokToken } from '../_lib/tiktok.js';
 import { syncTikTokShopOrders, getTikTokStoresToSync } from '../_lib/tiktokSync.js';
@@ -416,17 +417,52 @@ async function handler(req, res) {
     // it). Runs last and shares this same deadline, never a fresh window, so on
     // a tight tick it defers sessions rather than pushing the cron past 60s.
     let flashSessions = 0;
+    let flashSynced = false;
     if (Date.now() < deadline) {
       try {
         const flashResult = await syncStoreFlashSales(store, { deadline });
         flashSessions = flashResult.sessions ?? 0;
+        flashSynced = !flashResult.locked;
       } catch (err) {
         console.error('[cron/sync-all] flash sale sync failed for store', store.id, err);
         errors.push({ storeId: store.id, type: 'flash_sales', error: err.message });
       }
     }
 
-    return { storeId: store.id, touched, orders, products, packed, boosted, notified, flashSessions, errors };
+    // Flash Deals AUTO-RENEW, opt-in per store (flash_sale_auto_renew). The
+    // one Shopee WRITE in this cron. Only after a clean flash sync THIS run, so
+    // its view of booked sessions includes anything created by hand since the
+    // last tick. Books at most one slot per run; see api/_lib/flashAutoRenew.js.
+    let flashRenewed = 0;
+    if (flashSynced && Date.now() < deadline) {
+      try {
+        const renewResult = await autoRenewStore(store, { deadline });
+        flashRenewed = renewResult.renewed ?? 0;
+        if (renewResult.outcome && renewResult.outcome !== 'success') {
+          errors.push({
+            storeId: store.id,
+            type: 'flash_auto_renew',
+            error: `${renewResult.outcome}${renewResult.error ? `: ${renewResult.error}` : ''}`,
+          });
+        }
+      } catch (err) {
+        console.error('[cron/sync-all] flash auto-renew failed for store', store.id, err);
+        errors.push({ storeId: store.id, type: 'flash_auto_renew', error: err.message });
+      }
+    }
+
+    return {
+      storeId: store.id,
+      touched,
+      orders,
+      products,
+      packed,
+      boosted,
+      notified,
+      flashSessions,
+      flashRenewed,
+      errors,
+    };
   }
 
   const settled = await Promise.allSettled(stores.map(syncOneStore));
@@ -438,6 +474,7 @@ async function handler(req, res) {
   let totalBoosted = 0;
   let totalNotified = 0;
   let totalFlashSessions = 0;
+  let totalFlashRenewed = 0;
   const errors = [...preSyncErrors];
 
   for (let i = 0; i < settled.length; i += 1) {
@@ -452,13 +489,14 @@ async function handler(req, res) {
       continue;
     }
 
-    const { touched, orders, products, packed, boosted, notified, flashSessions, errors: storeErrors } = outcome.value;
+    const { touched, orders, products, packed, boosted, notified, flashSessions, flashRenewed, errors: storeErrors } = outcome.value;
     totalOrders += orders;
     totalProducts += products;
     totalPacked += packed;
     totalBoosted += boosted;
     totalNotified += notified;
     totalFlashSessions += flashSessions;
+    totalFlashRenewed += flashRenewed ?? 0;
     errors.push(...storeErrors);
     if (touched) storesSynced += 1;
   }
@@ -508,7 +546,7 @@ async function handler(req, res) {
 
   const elapsedMs = Date.now() - startedAt;
   console.log(
-    `[cron/sync-all] done in ${elapsedMs}ms — stores: ${storesSynced}/${stores.length}, orders: ${totalOrders}, products: ${totalProducts}, auto-packed: ${totalPacked}, auto-boosted: ${totalBoosted}, notified: ${totalNotified}, flash sessions: ${totalFlashSessions}, tiktok orders: ${totalTikTokOrders}, lazada orders: ${totalLazadaOrders}, errors: ${errors.length}`
+    `[cron/sync-all] done in ${elapsedMs}ms — stores: ${storesSynced}/${stores.length}, orders: ${totalOrders}, products: ${totalProducts}, auto-packed: ${totalPacked}, auto-boosted: ${totalBoosted}, notified: ${totalNotified}, flash sessions: ${totalFlashSessions}, flash auto-renewed: ${totalFlashRenewed}, tiktok orders: ${totalTikTokOrders}, lazada orders: ${totalLazadaOrders}, errors: ${errors.length}`
   );
 
   return res.status(200).json({
@@ -521,6 +559,7 @@ async function handler(req, res) {
     total_boosted: totalBoosted,
     total_notified: totalNotified,
     total_flash_sessions: totalFlashSessions,
+    total_flash_renewed: totalFlashRenewed,
     total_tiktok_orders: totalTikTokOrders,
     total_lazada_orders: totalLazadaOrders,
     elapsed_ms: elapsedMs,
