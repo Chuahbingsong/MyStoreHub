@@ -1604,8 +1604,9 @@ export default function FlashDeals() {
 
   // Sessions only — no variant rows. Item detail is fetched per-session on
   // demand (see the effect below).
-  const fetchAll = useCallback(async () => {
-    setLoading(true)
+  // quiet: background refresh — keep the list on screen instead of the spinner.
+  const fetchAll = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) setLoading(true)
     // Paged: ~44 sessions per store under the 7-day retention window, so this
     // scales with store count and would reach the cap at ~23 stores.
     const { data, error } = await selectAllPaged('flashDeals.sessions', (from, to) =>
@@ -1625,6 +1626,23 @@ export default function FlashDeals() {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchAll()
     fetchRenewState()
+  }, [fetchAll, fetchRenewState])
+
+  // The cron writes sessions created elsewhere (Seller Centre, BigSeller) every
+  // ~10 min. Without this the page showed only what existed when it mounted —
+  // and the installed app resumes from the background without remounting.
+  useEffect(() => {
+    const refresh = () => {
+      if (document.visibilityState !== 'visible') return
+      fetchAll({ quiet: true })
+      fetchRenewState()
+    }
+    const id = setInterval(refresh, 5 * 60_000)
+    document.addEventListener('visibilitychange', refresh)
+    return () => {
+      clearInterval(id)
+      document.removeEventListener('visibilitychange', refresh)
+    }
   }, [fetchAll, fetchRenewState])
 
   // Lazy-load variants for whichever session needs them — the inline expander,
@@ -1907,7 +1925,7 @@ export default function FlashDeals() {
           toast.error(t('flashDeals.tally.mixed', { parts: parts.join(t('flashDeals.tally.join')) }))
         }
 
-        if (tally.success + tally.partial + tally.unverified > 0) fetchAll()
+        if (tally.success + tally.partial + tally.unverified > 0) fetchAll({ quiet: true })
       } catch (err) {
         console.error('[flash-deals] copy batch failed', err)
         toast.error(t('flashDeals.copy.batchFailed'))

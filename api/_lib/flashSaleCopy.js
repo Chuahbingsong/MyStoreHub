@@ -1,7 +1,7 @@
 import { generateSign, SHOPEE_PARTNER_ID, SHOPEE_API_BASE } from './shopee.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { ensureFreshToken } from './shopeeSync.js';
-import { flashSaleGet } from './flashSaleSync.js';
+import { flashSaleGet, recordCopiedSession } from './flashSaleSync.js';
 import { selectAllPaged } from './supabaseSelect.js';
 
 // Flash Deals COPY — the only WRITE path to Shopee in this codebase.
@@ -130,7 +130,7 @@ export function buildCopyPayload(sourceItems) {
  */
 async function readBackModels(store, flashSaleId, { deadline }) {
   const models = [];
-  const seenItems = new Set();
+  const itemInfoById = new Map();
   let offset = 0;
   let totalCount = null;
 
@@ -143,14 +143,15 @@ async function readBackModels(store, flashSaleId, { deadline }) {
 
     const resp = data.response ?? {};
     totalCount = resp.total_count ?? totalCount;
-    for (const info of resp.item_info ?? []) seenItems.add(String(info.item_id));
+    for (const info of resp.item_info ?? []) itemInfoById.set(String(info.item_id), info);
     models.push(...(resp.models ?? []));
 
-    if (totalCount == null || seenItems.size >= totalCount || (resp.item_info ?? []).length === 0) break;
+    if (totalCount == null || itemInfoById.size >= totalCount || (resp.item_info ?? []).length === 0) break;
     offset += READBACK_PAGE_LIMIT;
   }
 
-  return { models, totalCount: totalCount ?? seenItems.size };
+  // item_info carries name + image, which recordCopiedSession stores.
+  return { models, itemInfoById, totalCount: totalCount ?? itemInfoById.size };
 }
 
 /**
@@ -298,13 +299,21 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
 
   // ---- 3. MANDATORY read-back + diff ----
   let diff;
+  let readBack;
   try {
-    const { models } = await readBackModels(freshStore, flashSaleId, { deadline });
-    diff = diffSentVsPersisted(payloadItems, models);
+    readBack = await readBackModels(freshStore, flashSaleId, { deadline });
+    diff = diffSentVsPersisted(payloadItems, readBack.models);
   } catch (err) {
     // Without a read-back we simply do not know what landed. That is reported
     // as unverified — never as success.
     console.error(`[flash-copy] [${store.id}] read-back failed for fs=${flashSaleId}:`, err.message);
+    // The session itself does exist on Shopee, so record its row (no items).
+    const recorded = await recordQuietly(store, {
+      flashSaleId,
+      timeslotId,
+      status: created.response?.status,
+      models: null,
+    });
     return {
       status: 'unverified',
       flashSaleId: String(flashSaleId),
@@ -313,10 +322,20 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
       sentCount: payloadItems.reduce((n, i) => n + i.models.length, 0),
       addError,
       readBackError: err.message,
+      recorded,
     };
   }
 
   const status = addError && diff.status === 'success' ? 'partial' : diff.status;
+
+  // ---- 4. record it locally so the page shows it now, not at the next sync ----
+  const recorded = await recordQuietly(store, {
+    flashSaleId,
+    timeslotId,
+    status: created.response?.status,
+    models: readBack.models,
+    itemInfoById: readBack.itemInfoById,
+  });
 
   return {
     status,
@@ -325,8 +344,24 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
     sourceFlashSaleId: String(source.flash_sale_id),
     itemCount: payloadItems.length,
     addError,
+    recorded,
     ...diff,
   };
+}
+
+/**
+ * recordCopiedSession, best-effort: the copy's verdict comes from Shopee and
+ * must not change because a local write failed. The next cron sync records the
+ * session anyway, so a failure here only delays it showing. Returns true/false.
+ */
+async function recordQuietly(store, session) {
+  try {
+    await recordCopiedSession(store, session);
+    return true;
+  } catch (err) {
+    console.error(`[flash-copy] [${store.id}] could not record fs=${session.flashSaleId} locally:`, err.message);
+    return false;
+  }
 }
 
 // Session-bearing auto-renew outcomes: a session exists (or may exist) on the
