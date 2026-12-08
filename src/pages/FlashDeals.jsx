@@ -1604,8 +1604,9 @@ export default function FlashDeals() {
 
   // Sessions only — no variant rows. Item detail is fetched per-session on
   // demand (see the effect below).
-  const fetchAll = useCallback(async () => {
-    setLoading(true)
+  // quiet: background refresh — keep the list on screen instead of the spinner.
+  const fetchAll = useCallback(async ({ quiet = false } = {}) => {
+    if (!quiet) setLoading(true)
     // Paged: ~44 sessions per store under the 7-day retention window, so this
     // scales with store count and would reach the cap at ~23 stores.
     const { data, error } = await selectAllPaged('flashDeals.sessions', (from, to) =>
@@ -1626,6 +1627,28 @@ export default function FlashDeals() {
     fetchAll()
     fetchRenewState()
   }, [fetchAll, fetchRenewState])
+
+  // The cron writes sessions created elsewhere (Seller Centre, BigSeller) every
+  // ~10 min. Without this the page showed only what existed when it mounted —
+  // and the installed app resumes from the background without remounting.
+  // So reload quietly when the app comes back into view: sessions only (plus
+  // the small auto-renew state), and variants only for an open detail sheet.
+  useEffect(() => {
+    const refresh = async () => {
+      if (document.visibilityState !== 'visible') return
+      fetchAll({ quiet: true })
+      fetchRenewState()
+      if (!openSaleId) return
+      const { data, error } = await selectAllPaged('flashDeals.items', (from, to) =>
+        supabase.from('flash_sale_items').select(ITEM_SELECT).eq('flash_sale_row_id', openSaleId).range(from, to)
+      )
+      // On failure keep the variants already on screen.
+      if (error) return console.error('[flash-deals] item reload failed', error)
+      setItemsBySale((prev) => ({ ...prev, [openSaleId]: data ?? [] }))
+    }
+    document.addEventListener('visibilitychange', refresh)
+    return () => document.removeEventListener('visibilitychange', refresh)
+  }, [fetchAll, fetchRenewState, openSaleId])
 
   // Lazy-load variants for whichever session needs them — the inline expander,
   // the detail sheet, or the copy preview all share one cache keyed on session
@@ -1907,7 +1930,7 @@ export default function FlashDeals() {
           toast.error(t('flashDeals.tally.mixed', { parts: parts.join(t('flashDeals.tally.join')) }))
         }
 
-        if (tally.success + tally.partial + tally.unverified > 0) fetchAll()
+        if (tally.success + tally.partial + tally.unverified > 0) fetchAll({ quiet: true })
       } catch (err) {
         console.error('[flash-deals] copy batch failed', err)
         toast.error(t('flashDeals.copy.batchFailed'))

@@ -283,6 +283,82 @@ async function persistItems(storeId, flashSaleRowId, models, itemInfoById, produ
   };
 }
 
+/* ------------------------- record a session we created --------------------- */
+
+/**
+ * Writes a session that copyFlashSale just created into flash_sales (and its
+ * variants into flash_sale_items) so it shows on the Flash Deals page at once.
+ * Without this a copied session was invisible until the next cron sync
+ * (up to 10 min), and a copy that raced a running sync waited a full extra
+ * tick.
+ *
+ * Built from data the copy already holds, with NO extra Shopee call:
+ *   - start/end from the cached flash_sale_slots row,
+ *   - status from create_shop_flash_sale's response,
+ *   - variants from the copy's own read-back (get_shop_flash_sale_items).
+ * get_shop_flash_sale is deliberately not used: it reports item_count=0 for
+ * ~2 min after a write (see flashSaleCopy.js). The next cron sync overwrites
+ * this row with Shopee's list view, so any field here is provisional.
+ *
+ * models === null (read-back failed) records the session row only.
+ * Returns the flash_sales row id. Throws on any failure; callers treat it as
+ * best-effort.
+ */
+export async function recordCopiedSession(store, { flashSaleId, timeslotId, status, models, itemInfoById }) {
+  const { data: slot, error: slotError } = await supabaseAdmin
+    .from('flash_sale_slots')
+    .select('start_time, end_time')
+    .eq('timeslot_id', String(timeslotId))
+    .maybeSingle();
+  if (slotError) throw new Error(`failed to load slot ${timeslotId}: ${slotError.message}`);
+  if (!slot) throw new Error(`slot ${timeslotId} is not in flash_sale_slots`);
+
+  const { data: row, error: upsertError } = await supabaseAdmin
+    .from('flash_sales')
+    .upsert(
+      {
+        store_id: store.id,
+        flash_sale_id: String(flashSaleId),
+        timeslot_id: String(timeslotId),
+        status: status ?? null,
+        type: TYPE_UPCOMING, // copies only ever target a future slot
+        start_time: slot.start_time,
+        end_time: slot.end_time,
+        item_count: models ? new Set(models.map((m) => String(m.item_id))).size : null,
+        // A session created seconds ago has none; the cron fills real values.
+        click_count: 0,
+        remindme_count: 0,
+        observed_at: new Date().toISOString(),
+      },
+      { onConflict: 'store_id,flash_sale_id' }
+    )
+    .select('id')
+    .single();
+  if (upsertError) throw new Error(`failed to record flash sale: ${upsertError.message}`);
+
+  if (models) {
+    const { data: products, error: productsError } = await selectAllPaged(
+      `products.flashMap[${store.id}]`,
+      (from, to) =>
+        supabaseAdmin.from('products').select('id, platform_product_id').eq('store_id', store.id).range(from, to)
+    );
+    if (productsError) throw new Error(`failed to load products: ${productsError.message}`);
+    const productIdByItemId = new Map((products ?? []).map((p) => [String(p.platform_product_id), p.id]));
+
+    const counts = await persistItems(store.id, row.id, models, itemInfoById ?? new Map(), productIdByItemId);
+    const { error: countsError } = await supabaseAdmin
+      .from('flash_sales')
+      .update({
+        enabled_model_count: counts.enabledModelCount,
+        enabled_item_count_derived: counts.enabledItemCount,
+      })
+      .eq('id', row.id);
+    if (countsError) throw new Error(`failed to record item counts: ${countsError.message}`);
+  }
+
+  return row.id;
+}
+
 /* --------------------------- on-demand single sync ------------------------- */
 
 // Minimum gap between two on-demand refreshes of the SAME session. Enforced
