@@ -1180,7 +1180,10 @@ function CopySheet({
         .eq('store_id', storeId)
         .in('status', ['pending', 'success', 'partial', 'unverified']),
     ])
-    const err = slotsErr || takenErr || renewErr
+    // A missing auto-renew table (migration not applied) means auto-renew has
+    // claimed nothing — not a reason to block a manual Copy.
+    const renewMissing = renewErr?.code === 'PGRST205' || renewErr?.code === '42P01'
+    const err = slotsErr || takenErr || (renewMissing ? null : renewErr)
     if (err) {
       console.error('[flash-deals] failed to load free slots', err)
       return { error: err }
@@ -1539,12 +1542,30 @@ export default function FlashDeals() {
       // to resume after AUTO_RENEW_MAX_FAILURES.
       const patch = { enabled: next, ...(next ? { consecutive_failures: 0 } : {}) }
       setRenewRules((prev) => ({ ...prev, [storeId]: { ...(prev[storeId] ?? { store_id: storeId }), ...patch } }))
-      const { error } = await supabase
-        .from('flash_sale_auto_renew')
-        .upsert({ store_id: storeId, ...patch, updated_at: new Date().toISOString() }, { onConflict: 'store_id' })
+      // Saved by the server (service role, checks the store is ours): the
+      // browser is read-only on flash_sale_auto_renew.
+      let error = null
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession()
+        if (!session) throw new Error('not logged in')
+        const res = await fetch(apiUrl('/api/shopee/copy-flash-sale?action=auto-renew'), {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${session.access_token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ store_id: storeId, enabled: next }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data.success) throw new Error(data.error ?? `HTTP ${res.status}`)
+      } catch (err) {
+        error = err
+      }
       if (error) {
         console.error('[flash-deals] auto-renew save failed', error)
-        toast.error(t('flashDeals.autoRenew.saveFailed'))
+        toast.error(`${t('flashDeals.autoRenew.saveFailed')} ${error.message}`)
       } else {
         toast.success(
           t(next ? 'flashDeals.autoRenew.onToast' : 'flashDeals.autoRenew.offToast', {

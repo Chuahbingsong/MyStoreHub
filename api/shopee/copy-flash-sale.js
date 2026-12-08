@@ -47,6 +47,11 @@ async function handler(req, res) {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
+  // Auto-renew switch. Saved here (service role) rather than by a browser
+  // upsert, so the browser stays read-only on flash_sale_auto_renew. Writes
+  // nothing to Shopee, so it sits before the Copy gate.
+  if (req.query?.action === 'auto-renew') return handleAutoRenewSave(req, res, user);
+
   // The gate, before anything can reach Shopee.
   if (!COPY_ENABLED) {
     return res.status(503).json({
@@ -160,4 +165,46 @@ async function handler(req, res) {
     await logSyncComplete(logId, 'error', err.message);
     return res.status(502).json({ success: false, error: err.message });
   }
+}
+
+/**
+ * POST ?action=auto-renew  body { store_id, enabled }
+ * Turns a store's flash-deal auto-renew on or off. Switching ON also clears a
+ * failure pause (consecutive_failures), which is the documented way to resume.
+ */
+async function handleAutoRenewSave(req, res, user) {
+  const { store_id: storeId, enabled } = req.body ?? {};
+  if (!storeId || typeof enabled !== 'boolean') {
+    return res.status(400).json({ success: false, error: 'store_id and enabled (boolean) are required' });
+  }
+
+  const { data: store, error: storeError } = await supabaseAdmin
+    .from('stores')
+    .select('id, user_id')
+    .eq('id', storeId)
+    .eq('platform', 'shopee')
+    .maybeSingle();
+  if (storeError) {
+    console.error('[copy-flash-sale] auto-renew: failed to load store', storeError);
+    return res.status(500).json({ success: false, error: 'Failed to load store' });
+  }
+  if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
+  if (store.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
+
+  const row = {
+    store_id: store.id,
+    enabled,
+    updated_at: new Date().toISOString(),
+    ...(enabled ? { consecutive_failures: 0 } : {}),
+  };
+  const { data: rule, error } = await supabaseAdmin
+    .from('flash_sale_auto_renew')
+    .upsert(row, { onConflict: 'store_id' })
+    .select('store_id, enabled, consecutive_failures, last_run_at, last_status, last_message')
+    .single();
+  if (error) {
+    console.error('[copy-flash-sale] auto-renew: save failed', error);
+    return res.status(500).json({ success: false, error: `Could not save auto-renew: ${error.message}` });
+  }
+  return res.status(200).json({ success: true, rule });
 }

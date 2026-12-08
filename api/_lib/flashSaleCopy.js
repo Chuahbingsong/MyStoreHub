@@ -334,6 +334,11 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
 // in supabase/flash_auto_renew_migration.sql.
 export const RENEW_SLOT_TAKEN_STATUSES = ['pending', 'success', 'partial', 'unverified'];
 
+/** PostgREST "table not in schema cache" or Postgres "relation does not exist". */
+export function isMissingTable(error) {
+  return error?.code === 'PGRST205' || error?.code === '42P01';
+}
+
 /**
  * Everything copyFlashSale does before its first Shopee write: fresh token,
  * source session + enabled items, and the slot-free guard. Any throw from here
@@ -391,7 +396,16 @@ async function prepareCopy(store, sourceRowId, timeslotId, ownAttemptId) {
     .eq('timeslot_id', String(timeslotId))
     .in('status', RENEW_SLOT_TAKEN_STATUSES)
     .limit(1);
-  if (renewedError) throw new Error(`failed to check auto-renew slots: ${renewedError.message}`);
+  // A MISSING table (migration not applied: PGRST205 / 42P01) is not a reason
+  // to block a manual Copy: auto-renew claims its slot in that table before
+  // any Shopee write, so without the table no auto-renew session can exist.
+  // Any other error still fails closed.
+  if (renewedError && !isMissingTable(renewedError)) {
+    throw new Error(`failed to check auto-renew slots: ${renewedError.message}`);
+  }
+  if (renewedError) {
+    console.warn('[flash-copy] flash_sale_renew_attempts missing — run supabase/flash_auto_renew_migration.sql');
+  }
   if ((renewed ?? []).length > 0 && renewed[0].id !== ownAttemptId) {
     throw new Error(
       `slot ${timeslotId} is already being auto-renewed for this store (${renewed[0].flash_sale_id ?? renewed[0].status})`
