@@ -37,7 +37,7 @@ import { selectAllPaged } from '@/lib/supabaseSelect'
 import { cn } from '@/lib/utils'
 import { apiUrl, describeRequestError } from '@/lib/apiBase'
 import { useTranslation } from '@/lib/i18n/I18nContext'
-import { formatDuration, formatShortAgoFrom } from '@/lib/i18n/datetime'
+import { formatDateTime, formatDuration, formatShortAgoFrom } from '@/lib/i18n/datetime'
 
 // Dense row view of Shopee flash sale sessions.
 //
@@ -412,6 +412,7 @@ function SessionRow({
   onDetails,
   autoRenew,
   onAutoRenew,
+  renewAttempt,
 }) {
   const { t } = useTranslation()
   const { date, range, nextDay } = slotRange(sale)
@@ -428,6 +429,7 @@ function SessionRow({
           +1
         </span>
       )}
+      <RenewedMark attempt={renewAttempt} />
     </span>
   )
 
@@ -669,25 +671,84 @@ function SessionDetails({ sale, nowMs }) {
   )
 }
 
-// MOCK UI ONLY. No logic, no scheduling, no persistence — it exists so the
-// layout can be judged before the real thing is built. It cannot renew
-// anything: renewing means creating a flash sale on Shopee, which is the Copy
-// path, and that is disabled.
-function AutoRenewRow({ enabled, onChange }) {
-  const { t } = useTranslation()
+// Mirrors MAX_CONSECUTIVE_FAILURES in api/_lib/flashAutoRenew.js.
+const AUTO_RENEW_MAX_FAILURES = 3
+
+const RENEW_STATUS_CLS = {
+  success: 'text-green-700',
+  partial: 'text-yellow-700',
+  unverified: 'text-yellow-700',
+  pending: 'text-gray-500',
+  rejected: 'text-red-700',
+  error: 'text-red-700',
+}
+
+// Small marker on a session that auto-renew created. Its result is the copy's
+// own read-back verdict, recorded in flash_sale_renew_attempts.
+function RenewedMark({ attempt }) {
+  const { t, locale } = useTranslation()
+  if (!attempt) return null
+  const label = t('flashDeals.autoRenew.badge', {
+    when: formatDateTime(locale, attempt.created_at),
+    status: t(`flashDeals.autoRenew.status.${attempt.status}`),
+  })
   return (
-    <div className="flex items-center justify-between gap-3 border-b border-[#ECECEC] py-3">
-      <div className="min-w-0">
-        <p className="flex items-center gap-1.5 text-sm text-[#1F2937]">
-          <Repeat className="h-3.5 w-3.5 text-gray-400" />
-          {t('flashDeals.autoRenew.title')}
-          <span className="rounded bg-gray-100 px-1.5 py-0.5 text-[10px] font-medium text-gray-500">
-            {t('flashDeals.autoRenew.previewBadge')}
+    <span title={label} aria-label={label} className={cn('shrink-0', RENEW_STATUS_CLS[attempt.status])}>
+      <Repeat className="h-3 w-3" />
+    </span>
+  )
+}
+
+// The switch is PER STORE (flash_sale_auto_renew): sessions are deleted 7 days
+// after they end, so a per-session flag would vanish with its session. Every
+// row of the store shows and flips the same setting.
+function AutoRenewRow({ sale, rule, attempt, onChange }) {
+  const { t, locale } = useTranslation()
+  const enabled = !!rule?.enabled
+  const paused = enabled && (rule?.consecutive_failures ?? 0) >= AUTO_RENEW_MAX_FAILURES
+  return (
+    <div className="border-b border-[#ECECEC] py-3">
+      <div className="flex items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="flex items-center gap-1.5 text-sm text-[#1F2937]">
+            <Repeat className="h-3.5 w-3.5 text-gray-400" />
+            {t('flashDeals.autoRenew.title', { store: sale.stores?.shop_name ?? '' })}
+          </p>
+          <p className="mt-0.5 text-[11px] text-gray-500">{t('flashDeals.autoRenew.description')}</p>
+        </div>
+        <Switch checked={enabled} onCheckedChange={onChange} />
+      </div>
+
+      <p className="mt-1.5 text-[11px] text-gray-500">
+        {rule?.last_run_at ? (
+          <>
+            {t('flashDeals.autoRenew.lastRun', { when: formatDateTime(locale, rule.last_run_at) })}{' '}
+            <span className={RENEW_STATUS_CLS[rule.last_status]}>
+              {t(`flashDeals.autoRenew.status.${rule.last_status}`)}
+            </span>
+          </>
+        ) : (
+          t('flashDeals.autoRenew.neverRun')
+        )}
+      </p>
+      {rule?.last_message && rule.last_status !== 'success' && (
+        <p className="mt-0.5 break-words font-mono text-[10px] text-gray-400">{rule.last_message}</p>
+      )}
+      {paused && (
+        <p className="mt-1 text-[11px] text-red-700">
+          {t('flashDeals.autoRenew.paused', { count: rule.consecutive_failures })}
+        </p>
+      )}
+      {attempt && (
+        <p className="mt-1 text-[11px] text-gray-500">
+          {t('flashDeals.autoRenew.sessionRenewed', {
+            when: formatDateTime(locale, attempt.created_at),
+          })}{' '}
+          <span className={RENEW_STATUS_CLS[attempt.status]}>
+            {t(`flashDeals.autoRenew.status.${attempt.status}`)}
           </span>
         </p>
-        <p className="mt-0.5 text-[11px] text-gray-500">{t('flashDeals.autoRenew.notActive')}</p>
-      </div>
-      <Switch checked={enabled} onCheckedChange={onChange} />
+      )}
     </div>
   )
 }
@@ -1100,6 +1161,7 @@ function CopySheet({
     const [
       { data: allSlots, error: slotsErr },
       { data: taken, error: takenErr },
+      { data: renewTaken, error: renewErr },
     ] = await Promise.all([
       selectAllPaged('flashDeals.slots', (from, to) =>
         supabase
@@ -1110,14 +1172,23 @@ function CopySheet({
           .range(from, to)
       ),
       supabase.from('flash_sales').select('timeslot_id').eq('store_id', storeId),
+      // A session auto-renew just created only reaches flash_sales on the next
+      // sync; until then its attempt row is what marks the slot as taken.
+      supabase
+        .from('flash_sale_renew_attempts')
+        .select('timeslot_id')
+        .eq('store_id', storeId)
+        .in('status', ['pending', 'success', 'partial', 'unverified']),
     ])
-    const err = slotsErr || takenErr
+    const err = slotsErr || takenErr || renewErr
     if (err) {
       console.error('[flash-deals] failed to load free slots', err)
       return { error: err }
     }
     // Occupancy is per-store: another shop holding this slot is irrelevant.
-    const takenIds = new Set((taken ?? []).map((t) => String(t.timeslot_id)))
+    const takenIds = new Set(
+      [...(taken ?? []), ...(renewTaken ?? [])].map((t) => String(t.timeslot_id))
+    )
     return { slots: (allSlots ?? []).filter((s) => !takenIds.has(String(s.timeslot_id))) }
   }, [storeId])
 
@@ -1430,9 +1501,61 @@ export default function FlashDeals() {
   const [selectedIds, setSelectedIds] = useState(() => new Set())
   const [nowMs, setNowMs] = useState(() => Date.now())
   const [syncingId, setSyncingId] = useState(null)
-  // MOCK ONLY — see AutoRenewRow. Nothing reads this but the switches
-  // themselves, and it resets on reload.
-  const [autoRenewBySale, setAutoRenewBySale] = useState({})
+  // Auto-renew: one rule per store (keyed by store_id) and the sessions it
+  // created (keyed by Shopee flash_sale_id). Read via RLS; results are written
+  // only by the cron (api/_lib/flashAutoRenew.js).
+  const [renewRules, setRenewRules] = useState({})
+  const [renewAttempts, setRenewAttempts] = useState({})
+
+  const fetchRenewState = useCallback(async () => {
+    // Sessions are kept 7 days after they end; 10 days of attempts covers them.
+    const since = new Date(Date.now() - 10 * 24 * 3_600_000).toISOString()
+    const [rulesRes, attemptsRes] = await Promise.all([
+      supabase
+        .from('flash_sale_auto_renew')
+        .select('store_id, enabled, consecutive_failures, last_run_at, last_status, last_message'),
+      selectAllPaged('flashDeals.renewAttempts', (from, to) =>
+        supabase
+          .from('flash_sale_renew_attempts')
+          .select('flash_sale_id, status, created_at')
+          .not('flash_sale_id', 'is', null)
+          .gte('created_at', since)
+          .range(from, to)
+      ),
+    ])
+    if (rulesRes.error) console.error('[flash-deals] auto-renew rules load failed', rulesRes.error)
+    else setRenewRules(Object.fromEntries((rulesRes.data ?? []).map((r) => [r.store_id, r])))
+    if (attemptsRes.error) console.error('[flash-deals] auto-renew attempts load failed', attemptsRes.error)
+    else
+      setRenewAttempts(
+        Object.fromEntries((attemptsRes.data ?? []).map((a) => [String(a.flash_sale_id), a]))
+      )
+  }, [])
+
+  const handleAutoRenew = useCallback(
+    async (sale, next) => {
+      const storeId = sale.store_id
+      // Switching ON also clears a failure pause — that is the documented way
+      // to resume after AUTO_RENEW_MAX_FAILURES.
+      const patch = { enabled: next, ...(next ? { consecutive_failures: 0 } : {}) }
+      setRenewRules((prev) => ({ ...prev, [storeId]: { ...(prev[storeId] ?? { store_id: storeId }), ...patch } }))
+      const { error } = await supabase
+        .from('flash_sale_auto_renew')
+        .upsert({ store_id: storeId, ...patch, updated_at: new Date().toISOString() }, { onConflict: 'store_id' })
+      if (error) {
+        console.error('[flash-deals] auto-renew save failed', error)
+        toast.error(t('flashDeals.autoRenew.saveFailed'))
+      } else {
+        toast.success(
+          t(next ? 'flashDeals.autoRenew.onToast' : 'flashDeals.autoRenew.offToast', {
+            store: sale.stores?.shop_name ?? '',
+          })
+        )
+      }
+      fetchRenewState()
+    },
+    [t, fetchRenewState]
+  )
 
   // Re-render every 30s so countdowns stay honest without refetching.
   useEffect(() => {
@@ -1480,7 +1603,8 @@ export default function FlashDeals() {
   useEffect(() => {
     // eslint-disable-next-line react-hooks/set-state-in-effect
     fetchAll()
-  }, [fetchAll])
+    fetchRenewState()
+  }, [fetchAll, fetchRenewState])
 
   // Lazy-load variants for whichever session needs them — the inline expander,
   // the detail sheet, or the copy preview all share one cache keyed on session
@@ -1910,10 +2034,9 @@ export default function FlashDeals() {
                     setCopySaleId(s.id)
                   }}
                   onDetails={(s) => setOpenSaleId(s.id)}
-                  autoRenew={!!autoRenewBySale[sale.id]}
-                  onAutoRenew={(next) =>
-                    setAutoRenewBySale((prev) => ({ ...prev, [sale.id]: next }))
-                  }
+                  autoRenew={!!renewRules[sale.store_id]?.enabled}
+                  onAutoRenew={(next) => handleAutoRenew(sale, next)}
+                  renewAttempt={renewAttempts[String(sale.flash_sale_id)]}
                 />
 
                 {expandedId === sale.id && (
@@ -1979,10 +2102,10 @@ export default function FlashDeals() {
             {openSale && <SessionDetails sale={openSale} nowMs={nowMs} />}
             {openSale && (
               <AutoRenewRow
-                enabled={!!autoRenewBySale[openSale.id]}
-                onChange={(next) =>
-                  setAutoRenewBySale((prev) => ({ ...prev, [openSale.id]: next }))
-                }
+                sale={openSale}
+                rule={renewRules[openSale.store_id]}
+                attempt={renewAttempts[String(openSale.flash_sale_id)]}
+                onChange={(next) => handleAutoRenew(openSale, next)}
               />
             )}
             {loadingItemsFor === openSaleId ? (

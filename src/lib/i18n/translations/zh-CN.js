@@ -267,7 +267,7 @@ export default {
     title: '限时秒杀',
     subtitle: 'Shopee 限时秒杀场次',
     monitoringNote:
-      '仅作监控之用。这些时段由 BigSeller 创建和填充 —— MyStore Hub 只负责读取，让你在一处查看价格、配额和时间安排。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
+      '为店铺开启自动续期后，MyStore Hub 会复制该店铺最新的场次，保持未来 24 小时的时段都已预订，无需再用 BigSeller。也可以用"复制"手动预订时段。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
     copyDisabledHint: '复制功能即将推出 —— 有待 8 月 2 日时段归属测试结果',
     tabs: {
       ongoing: '进行中',
@@ -340,9 +340,25 @@ export default {
     },
     autoRenew: {
       short: '自动续期',
-      title: '自动续期此时段',
-      previewBadge: '预览',
-      notActive: '尚未启用 —— 此开关目前不起作用。',
+      title: '自动续期 {{store}}',
+      description:
+        '用此店铺最新的场次（相同规格和价格）保持未来 24 小时的 Shopee 时段都已预订。每次同步最多预订一个时段。',
+      lastRun: '上次运行 {{when}} ·',
+      neverRun: '尚未运行',
+      paused: '连续 {{count}} 次失败，已暂停。关闭后再打开即可恢复。',
+      sessionRenewed: '此场次由自动续期创建于 {{when}} ·',
+      badge: '自动续期于 {{when}} · {{status}}',
+      onToast: '已为 {{store}} 开启自动续期',
+      offToast: '已为 {{store}} 关闭自动续期',
+      saveFailed: '无法保存自动续期设置。',
+      status: {
+        pending: '进行中',
+        success: '成功',
+        partial: '部分成功',
+        unverified: '未验证',
+        rejected: 'Shopee 已拒绝',
+        error: '错误',
+      },
     },
     modelStatus: {
       disabled: '已停用',

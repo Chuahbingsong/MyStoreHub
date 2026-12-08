@@ -76,7 +76,12 @@ async function flashSalePost(store, path, body) {
 
   if (!response.ok || data.error) {
     console.error('[flash-copy] call rejected', path, data);
-    throw new Error(data.message || data.error || `${path} rejected`);
+    const err = new Error(data.message || data.error || `${path} rejected`);
+    // Shopee answered and said no — distinct from a network failure, where the
+    // write may or may not have landed. Auto-renew relies on this distinction
+    // to tell "slot refused, no session" from "session state unknown".
+    err.shopeeRejected = true;
+    throw err;
   }
 
   return data;
@@ -192,8 +197,14 @@ export function diffSentVsPersisted(payloadItems, persistedModels) {
   }
 
   for (const [key, p] of persisted) {
-    if (!sent.has(key)) unexpected.push({ key, modelName: p.model_name ?? null });
-    // status 1 = enabled. Anything else on a model we just wrote, or any
+    if (!sent.has(key)) {
+      // Shopee lists every variant of an added item, including siblings we
+      // never sent, as disabled (status 0). Those are not rejections of
+      // anything we asked for, so they are reported as `unexpected` only.
+      unexpected.push({ key, modelName: p.model_name ?? null });
+      continue;
+    }
+    // status 1 = enabled. Anything else on a model we SENT, or any
     // reject_reason at all, is surfaced rather than averaged away.
     if (p.reject_reason || (p.status != null && p.status !== 1)) {
       rejected.push({
@@ -247,44 +258,16 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
   }
 
   const deadline = options.deadline ?? Date.now() + 25_000;
-  const freshStore = await ensureFreshToken(store);
 
-  // ---- source ----
-  const { data: source, error: sourceError } = await supabaseAdmin
-    .from('flash_sales')
-    .select('id, store_id, flash_sale_id, start_time, end_time')
-    .eq('id', sourceRowId)
-    .eq('store_id', store.id)
-    .maybeSingle();
-  if (sourceError) throw new Error(`failed to load source session: ${sourceError.message}`);
-  if (!source) throw new Error('source session not found for this store');
-
-  const { data: sourceItems, error: itemsError } = await selectAllPaged(
-    `flashCopy.source[${sourceRowId}]`,
-    (from, to) =>
-      supabaseAdmin
-        .from('flash_sale_items')
-        .select('item_id, model_id, item_name, model_name, status, input_promotion_price, campaign_stock, purchase_limit')
-        .eq('flash_sale_row_id', sourceRowId)
-        .range(from, to)
-  );
-  if (itemsError) throw new Error(`failed to load source items: ${itemsError.message}`);
-
-  const payloadItems = buildCopyPayload(sourceItems ?? []);
-  if (payloadItems.length === 0) {
-    throw new Error('source session has no enabled items to copy');
-  }
-
-  // ---- guard: slot must be free for THIS store ----
-  const { data: occupied, error: occupiedError } = await supabaseAdmin
-    .from('flash_sales')
-    .select('id, flash_sale_id')
-    .eq('store_id', store.id)
-    .eq('timeslot_id', String(timeslotId))
-    .limit(1);
-  if (occupiedError) throw new Error(`failed to check slot: ${occupiedError.message}`);
-  if ((occupied ?? []).length > 0) {
-    throw new Error(`slot ${timeslotId} already has a session (${occupied[0].flash_sale_id}) for this store`);
+  // Everything up to create_shop_flash_sale is local preparation: a failure
+  // there provably sent nothing to Shopee, which auto-renew needs to know (it
+  // may safely retry such a slot later).
+  let freshStore, source, payloadItems;
+  try {
+    ({ freshStore, source, payloadItems } = await prepareCopy(store, sourceRowId, timeslotId, options.ownAttemptId ?? null));
+  } catch (err) {
+    err.beforeShopeeWrite = true;
+    throw err;
   }
 
   // ---- 1. create ----
@@ -344,4 +327,95 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
     addError,
     ...diff,
   };
+}
+
+// Session-bearing auto-renew outcomes: a session exists (or may exist) on the
+// slot. Kept in step with api/_lib/flashAutoRenew.js and the CHECK constraint
+// in supabase/flash_auto_renew_migration.sql.
+export const RENEW_SLOT_TAKEN_STATUSES = ['pending', 'success', 'partial', 'unverified'];
+
+/**
+ * Everything copyFlashSale does before its first Shopee write: fresh token,
+ * source session + enabled items, and the slot-free guard. Any throw from here
+ * means nothing reached Shopee.
+ */
+async function prepareCopy(store, sourceRowId, timeslotId, ownAttemptId) {
+  const freshStore = await ensureFreshToken(store);
+
+  // ---- source ----
+  const { data: source, error: sourceError } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, store_id, flash_sale_id, start_time, end_time')
+    .eq('id', sourceRowId)
+    .eq('store_id', store.id)
+    .maybeSingle();
+  if (sourceError) throw new Error(`failed to load source session: ${sourceError.message}`);
+  if (!source) throw new Error('source session not found for this store');
+
+  const { data: sourceItems, error: itemsError } = await selectAllPaged(
+    `flashCopy.source[${sourceRowId}]`,
+    (from, to) =>
+      supabaseAdmin
+        .from('flash_sale_items')
+        .select('item_id, model_id, item_name, model_name, status, input_promotion_price, campaign_stock, purchase_limit')
+        .eq('flash_sale_row_id', sourceRowId)
+        .range(from, to)
+  );
+  if (itemsError) throw new Error(`failed to load source items: ${itemsError.message}`);
+
+  const payloadItems = buildCopyPayload(sourceItems ?? []);
+  if (payloadItems.length === 0) {
+    throw new Error('source session has no enabled items to copy');
+  }
+
+  // ---- guard: slot must be free for THIS store ----
+  const { data: occupied, error: occupiedError } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, flash_sale_id')
+    .eq('store_id', store.id)
+    .eq('timeslot_id', String(timeslotId))
+    .limit(1);
+  if (occupiedError) throw new Error(`failed to check slot: ${occupiedError.message}`);
+  if ((occupied ?? []).length > 0) {
+    throw new Error(`slot ${timeslotId} already has a session (${occupied[0].flash_sale_id}) for this store`);
+  }
+
+  // An auto-renew session created on this slot may not have reached
+  // flash_sales yet (that happens on the next sync), so its attempt row is the
+  // only record of it. Auto-renew writes its own row BEFORE calling copy and
+  // passes that row id as ownAttemptId, so only OTHER attempts block it.
+  const { data: renewed, error: renewedError } = await supabaseAdmin
+    .from('flash_sale_renew_attempts')
+    .select('id, status, flash_sale_id')
+    .eq('store_id', store.id)
+    .eq('timeslot_id', String(timeslotId))
+    .in('status', RENEW_SLOT_TAKEN_STATUSES)
+    .limit(1);
+  if (renewedError) throw new Error(`failed to check auto-renew slots: ${renewedError.message}`);
+  if ((renewed ?? []).length > 0 && renewed[0].id !== ownAttemptId) {
+    throw new Error(
+      `slot ${timeslotId} is already being auto-renewed for this store (${renewed[0].flash_sale_id ?? renewed[0].status})`
+    );
+  }
+
+  return { freshStore, source, payloadItems };
+}
+
+/**
+ * One-line sync_logs detail for a copy result. Shared by the manual endpoint
+ * and auto-renew so both read the same in the logs.
+ */
+export function describeCopyResult(result) {
+  if (result.status === 'success') {
+    return `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.persistedCount}/${result.sentCount} models`;
+  }
+  return (
+    `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.status.toUpperCase()} — ` +
+    `${result.persistedCount ?? '?'}/${result.sentCount} models` +
+    (result.missing?.length ? `; missing ${result.missing.map((m) => m.key).join(', ')}` : '') +
+    (result.priceMismatches?.length ? `; price drift on ${result.priceMismatches.length}` : '') +
+    (result.rejected?.length ? `; rejected ${result.rejected.length}` : '') +
+    (result.addError ? `; add error: ${result.addError}` : '') +
+    (result.readBackError ? `; read-back error: ${result.readBackError}` : '')
+  );
 }

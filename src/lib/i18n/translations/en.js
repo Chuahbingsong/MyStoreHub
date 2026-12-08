@@ -293,7 +293,7 @@ export default {
     title: 'Flash Deals',
     subtitle: 'Shopee flash sale sessions',
     monitoringNote:
-      "Monitoring only. BigSeller creates and fills these slots — MyStore Hub reads them so you can watch prices, quotas and timing in one place. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
+      "Turn on Auto-renew for a store and MyStore Hub keeps its next 24 hours of slots booked by copying its newest session, so BigSeller isn't needed for this. Copy books a slot by hand. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
     copyDisabledHint: 'Copy is coming soon — pending the 2 Aug slot-ownership test',
     // Tab labels. The tab KEYS (ongoing/upcoming/expired) are stable and come
     // from liveState(); only these labels change with the locale.
@@ -371,9 +371,25 @@ export default {
     },
     autoRenew: {
       short: 'Auto-renew',
-      title: 'Auto-renew this slot',
-      previewBadge: 'Preview',
-      notActive: 'Not active yet — this toggle does nothing so far.',
+      title: 'Auto-renew {{store}}',
+      description:
+        "Keeps the next 24 hours of Shopee slots booked with this store's newest session (same variants and prices). Books one slot per sync run.",
+      lastRun: 'Last run {{when}} ·',
+      neverRun: 'Not run yet',
+      paused: 'Paused after {{count}} failures in a row. Switch off and on again to resume.',
+      sessionRenewed: 'This session was created by auto-renew {{when}} ·',
+      badge: 'Auto-renewed {{when}} · {{status}}',
+      onToast: 'Auto-renew on for {{store}}',
+      offToast: 'Auto-renew off for {{store}}',
+      saveFailed: 'Could not save the auto-renew setting.',
+      status: {
+        pending: 'In progress',
+        success: 'Success',
+        partial: 'Partial',
+        unverified: 'Unverified',
+        rejected: 'Rejected by Shopee',
+        error: 'Error',
+      },
     },
     // Shopee's per-variant status enum (MODEL_STATUS), keyed by stable key.
     modelStatus: {
