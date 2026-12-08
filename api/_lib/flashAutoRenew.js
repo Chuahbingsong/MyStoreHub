@@ -7,6 +7,7 @@ import {
   COPY_WINDOW_MS,
   COPY_MAX_PER_WINDOW,
   RENEW_SLOT_TAKEN_STATUSES,
+  isMissingTable,
 } from './flashSaleCopy.js';
 import { sendStorePush } from './pushNotify.js';
 
@@ -188,6 +189,8 @@ export async function autoRenewStore(store, options = {}) {
     .select('enabled, consecutive_failures')
     .eq('store_id', store.id)
     .maybeSingle();
+  // Migration not applied yet: nothing can be switched on, so nothing to do.
+  if (isMissingTable(ruleError)) return { renewed: 0, skipped: 'not-installed' };
   if (ruleError) throw new Error(`load auto-renew rule: ${ruleError.message}`);
   if (!rule?.enabled) return { renewed: 0, skipped: 'off' };
   if (!COPY_ENABLED) return { renewed: 0, skipped: 'copy-disabled' };

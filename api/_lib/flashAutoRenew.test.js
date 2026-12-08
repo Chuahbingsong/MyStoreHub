@@ -144,3 +144,29 @@ test('a slot starting within 10 minutes is never booked; deleted sessions do not
     restore();
   }
 });
+
+/* --------------------------- migration not applied -------------------------- */
+
+test('missing auto-renew table: cron skips quietly instead of erroring', async () => {
+  const { autoRenewStore } = await import('./flashAutoRenew.js');
+  const original = supabaseAdmin.from;
+  supabaseAdmin.from = () => {
+    const result = { data: null, error: { code: 'PGRST205', message: 'Could not find the table' } };
+    const builder = new Proxy({}, { get: (_, p) => (p === 'then' ? (resolve) => resolve(result) : () => builder) });
+    return builder;
+  };
+  try {
+    const out = await autoRenewStore({ id: 'store' }, { deadline: Date.now() + 30_000 });
+    assert.equal(out.skipped, 'not-installed');
+  } finally {
+    supabaseAdmin.from = original;
+  }
+});
+
+test('isMissingTable recognises PostgREST and Postgres codes only', async () => {
+  const { isMissingTable } = await import('./flashSaleCopy.js');
+  assert.equal(isMissingTable({ code: 'PGRST205' }), true);
+  assert.equal(isMissingTable({ code: '42P01' }), true);
+  assert.equal(isMissingTable({ code: '42501' }), false); // permission denied must still fail closed
+  assert.equal(isMissingTable(null), false);
+});
