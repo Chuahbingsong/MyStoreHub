@@ -2,7 +2,7 @@ import { Fragment, useCallback, useEffect, useMemo, useRef, useState } from 'rea
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { useQuery, useQueryClient } from '@tanstack/react-query'
 import { toast } from 'sonner'
-import { Check, Copy, Loader2, Package, Printer, RefreshCw, ScanLine, Search, Truck, X } from 'lucide-react'
+import { Check, Copy, Loader2, MessageCircle, Package, Printer, RefreshCw, ScanLine, Search, Truck, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
@@ -517,7 +517,25 @@ function buyerHeadline(t, order) {
   return `${name} · ${order.region}`
 }
 
-function mapSupabaseOrder(row, storeNames, bigsellerStoreIds) {
+// Buyerdesk "Chat" link for Shopee / TikTok orders. Null (button hidden) when
+// VITE_BUYERDESK_URL isn't set or the order has no shop to point at. Opened
+// with window.open(_blank): the project has no Capacitor Browser plugin, so
+// there is no existing external-open approach to reuse.
+function buyerdeskChatUrl(order) {
+  const base = (import.meta.env.VITE_BUYERDESK_URL ?? '').trim().replace(/\/+$/, '')
+  if (!base) return null
+  if (order.rawPlatform !== 'shopee' && order.rawPlatform !== 'tiktok') return null
+  if (!order.shopPlatformId) return null
+  const q = new URLSearchParams({
+    platform: order.rawPlatform,
+    shop_id: String(order.shopPlatformId),
+    buyer_id: order.buyerUserId ?? '',
+    buyer_name: order.buyer ?? '',
+  })
+  return `${base}/c?${q.toString()}`
+}
+
+function mapSupabaseOrder(row, storeNames, bigsellerStoreIds, storeShopIds) {
   const platform = PLATFORM_LABELS[row.platform] ?? row.platform
   // shippedAt is passed for the website 'refunded' split (Returns vs
   // Cancelled) — see websiteRefundStatusKey in src/lib/orderStatus.js. It is
@@ -573,6 +591,11 @@ function mapSupabaseOrder(row, storeNames, bigsellerStoreIds) {
     platform_order_id: row.platform_order_id,
     platform,
     buyer: row.buyer_name || null,
+    // Platform buyer ID + the shop's platform ID, for the Buyerdesk Chat link.
+    // (The orders query is select('*'), so buyer_user_id is already fetched.)
+    buyerUserId: row.buyer_user_id || null,
+    rawPlatform: row.platform,
+    shopPlatformId: storeShopIds?.[row.store_id] ?? null,
     // Lazada and TikTok mask every buyer field their APIs return (see
     // BUYER_MASKED_PLATFORMS); the AWB label is the only place the full
     // details exist.
@@ -1384,16 +1407,18 @@ async function fetchOrdersQuery() {
   const hasShopeeStore = (storesRes.data ?? []).some((store) => store.platform === 'shopee')
 
   const storeNames = {}
+  const storeShopIds = {}
   const bigsellerStoreIds = new Set()
   ;(storesRes.data ?? []).forEach((store) => {
     storeNames[store.id] = store.shop_name || store.shop_id
+    storeShopIds[store.id] = store.shop_id
     // Read-only TikTok store fed by the BigSeller extension (stores.ingest_source).
     if (store.ingest_source === 'bigseller') bigsellerStoreIds.add(store.id)
   })
 
   const orders =
     !ordersRes.error && ordersRes.data
-      ? ordersRes.data.map((row) => mapSupabaseOrder(row, storeNames, bigsellerStoreIds))
+      ? ordersRes.data.map((row) => mapSupabaseOrder(row, storeNames, bigsellerStoreIds, storeShopIds))
       : []
 
   return {
@@ -2660,9 +2685,23 @@ export default function Orders() {
                     {t('orders.sections.buyer')}
                   </h3>
                   {/* Name, phone, address, region are all Shopee DATA. */}
-                  <p className="mt-1.5 text-lg font-bold text-[#1F2937]">
-                    {buyerHeadline(t, selectedOrder)}
-                  </p>
+                  <div className="mt-1.5 flex items-center justify-between gap-2">
+                    <p className="text-lg font-bold text-[#1F2937]">
+                      {buyerHeadline(t, selectedOrder)}
+                    </p>
+                    {buyerdeskChatUrl(selectedOrder) && (
+                      <Button
+                        type="button"
+                        variant="outline"
+                        size="sm"
+                        className="shrink-0 gap-1.5"
+                        onClick={() => window.open(buyerdeskChatUrl(selectedOrder), '_blank', 'noopener,noreferrer')}
+                      >
+                        <MessageCircle className="h-3.5 w-3.5" />
+                        {t('orders.chat')}
+                      </Button>
+                    )}
+                  </div>
                   {selectedOrder.buyerHidden ? (
                     <p className="mt-0.5 text-xs text-[#6B7280]">
                       {t('orders.buyerHidden', { platform: platformDisplayName(t, selectedOrder.platform) })}

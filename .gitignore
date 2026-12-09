@@ -15,3 +15,7 @@ bigseller-samples.txt
 
 # Supabase migration credentials
 migration.env
+
+# local probe scripts
+scripts/probe-chat-access.mjs
+scripts/backfill-buyer-user-id.mjs
