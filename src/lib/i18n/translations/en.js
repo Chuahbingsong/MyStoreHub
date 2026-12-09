@@ -753,6 +753,7 @@ export default {
     // Placeholders for empty Shopee fields; real values render untouched.
     unknownBuyer: 'Unknown Buyer',
     buyerHidden: 'Buyer details hidden by {{platform}} — see AWB label',
+    chat: 'Chat',
     unnamedItem: 'Item',
     copyTracking: 'Copy tracking number',
     viewImage: 'View larger image',

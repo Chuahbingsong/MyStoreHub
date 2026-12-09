@@ -18,6 +18,7 @@ import {
   decideTikTokBuyerCancel,
 } from './_lib/tiktokFulfil.js';
 import { handleTikTokWebhook } from './_lib/tiktokWebhook.js';
+import { handleGetToken, handleBuyerOrders } from './_lib/buyerdesk.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 import {
   isBigSellerStore,
@@ -42,11 +43,15 @@ export const config = { maxDuration: 60 };
 
 const corsHandler = withCors(handler);
 
+// ?action=get_token / buyer_orders are server-to-server too (Buyerdesk -> us).
 // ?action=webhook is server-to-server (TikTok -> us): it must read the raw
 // request stream before anything else, and needs no CORS, so it is dispatched
 // BEFORE the CORS wrapper.
 export default function entry(req, res) {
   if (req.query?.action === 'webhook') return handleTikTokWebhook(req, res);
+  // Buyerdesk server-to-server actions: shared-secret auth, no CORS headers.
+  if (req.query?.action === 'get_token') return handleGetToken(req, res);
+  if (req.query?.action === 'buyer_orders') return handleBuyerOrders(req, res);
   return corsHandler(req, res);
 }
 

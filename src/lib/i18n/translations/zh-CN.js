@@ -692,6 +692,7 @@ export default {
     truncated: '仅显示最近 {{count}} 个订单 —— 更早的订单未加载，因此以下计数和搜索不包含它们。',
     unknownBuyer: '未知买家',
     buyerHidden: '买家信息已被 {{platform}} 隐藏 —— 请查看运单面单',
+    chat: '聊天',
     unnamedItem: '商品',
     copyTracking: '复制运单号',
     viewImage: '查看大图',

@@ -179,7 +179,7 @@ async function fetchOrderIdList(shopCipher, accessToken, { days, deadline }) {
   return { orderIds, timeFrom, hasMore: more };
 }
 
-async function fetchOrderDetails(shopCipher, accessToken, orderIdBatch) {
+export async function fetchOrderDetails(shopCipher, accessToken, orderIdBatch) {
   const timestamp = nowUnix();
   const queryParams = {
     app_key: TIKTOK_APP_KEY,
@@ -251,6 +251,8 @@ function mapOrderToRow(storeId, tiktokOrder) {
     // TikTok masks the recipient name ("S***h"); store only that. buyer_email
     // is an anonymised chat relay address, not a name — no fallback to it.
     buyer_name: recipient.name ?? null,
+    // Get Order Detail 202309 returns the buyer's platform user ID as `user_id`.
+    buyer_user_id: tiktokOrder.user_id != null ? String(tiktokOrder.user_id) : null,
     shipping_address: recipient.full_address ?? null,
     region: tiktokCity(recipient),
     total_amount: payment.total_amount ?? null,

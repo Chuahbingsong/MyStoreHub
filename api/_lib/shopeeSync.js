@@ -209,9 +209,12 @@ async function refreshShopeeToken(store) {
 /**
  * Returns the store with a valid (refreshed if needed) access token.
  */
-export async function ensureFreshToken(store) {
+export async function ensureFreshToken(store, marginSeconds = 0) {
   const expiresAt = store.token_expires_at ? new Date(store.token_expires_at).getTime() : 0;
-  if (expiresAt <= Date.now()) {
+  // marginSeconds defaults to 0, so existing callers refresh exactly when the
+  // token has expired, as before. Server-to-server callers pass a margin to
+  // get a token that stays valid for at least that long.
+  if (expiresAt <= Date.now() + marginSeconds * 1000) {
     return refreshShopeeToken(store);
   }
   return store;
@@ -284,7 +287,7 @@ async function fetchOrderSnList(store, { days, deadline }) {
   return { orderSnList, hasMore: more };
 }
 
-async function fetchOrderDetails(store, orderSnBatch) {
+export async function fetchOrderDetails(store, orderSnBatch) {
   const path = '/api/v2/order/get_order_detail';
   const timestamp = nowUnix();
   const sign = generateSign(path, timestamp, store.access_token, store.shop_id);
@@ -309,7 +312,7 @@ async function fetchOrderDetails(store, orderSnBatch) {
     // below logs the raw value on every sync so the mapping stays verifiable
     // against real orders instead of resting on that alone.
     response_optional_fields:
-      'buyer_username,recipient_address,item_list,total_amount,order_status,create_time,pay_time,payment_method,shipping_carrier,package_list,buyer_cancel_reason,cancel_by,cancel_reason,message_to_seller',
+      'buyer_username,buyer_user_id,recipient_address,item_list,total_amount,order_status,create_time,pay_time,payment_method,shipping_carrier,package_list,buyer_cancel_reason,cancel_by,cancel_reason,message_to_seller',
   });
 
   const url = `${SHOPEE_API_BASE}${path}?${params.toString()}`;
@@ -358,6 +361,8 @@ function mapOrderToRow(storeId, shopeeOrder) {
     platform_order_id: shopeeOrder.order_sn,
     order_status: shopeeOrder.order_status,
     buyer_name: shopeeOrder.buyer_username ?? null,
+    // Platform buyer ID (Buyerdesk matches chats on it); Shopee returns a number.
+    buyer_user_id: shopeeOrder.buyer_user_id != null ? String(shopeeOrder.buyer_user_id) : null,
     shipping_address: recipientAddress.full_address ?? null,
     region: recipientAddress.state ?? null,
     total_amount: shopeeOrder.total_amount ?? null,
