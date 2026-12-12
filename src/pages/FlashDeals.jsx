@@ -2,6 +2,8 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
   AlertTriangle,
   Bell,
+  Bookmark,
+  BookmarkCheck,
   CalendarClock,
   Check,
   ChevronDown,
@@ -321,7 +323,7 @@ function ItemCount({ sale, expanded, onToggle }) {
   )
 }
 
-function ActionIcons({ sale, nowMs, syncing, onSync, onCopy, onDetails, className }) {
+function ActionIcons({ sale, nowMs, syncing, onSync, onCopy, onDetails, isTemplate, onSetTemplate, className }) {
   const { t } = useTranslation()
   // nowMs only ticks every 30s, so right after a sync it can still be BEHIND
   // observed_at — clamped at 0, otherwise the countdown briefly reads higher
@@ -375,6 +377,25 @@ function ActionIcons({ sale, nowMs, syncing, onSync, onCopy, onDetails, classNam
         <CopyIcon className="h-4 w-4" />
       </button>
 
+      {/* Auto-renew template: copied in full by every auto-renew. Opens a
+          confirm dialog; filled when this session is the current template. */}
+      <button
+        type="button"
+        onClick={() => onSetTemplate(sale)}
+        title={
+          isTemplate ? t('flashDeals.autoRenew.templateCurrent') : t('flashDeals.autoRenew.templateSet')
+        }
+        aria-label={t('flashDeals.autoRenew.templateSet')}
+        className={cn(
+          base,
+          isTemplate
+            ? 'border-green-200 bg-green-50 text-green-700 hover:bg-green-100'
+            : 'border-[#E8E6E1] bg-white text-[#2563EB] hover:bg-[#2563EB]/5'
+        )}
+      >
+        {isTemplate ? <BookmarkCheck className="h-4 w-4" /> : <Bookmark className="h-4 w-4" />}
+      </button>
+
       <button
         type="button"
         onClick={() => onDetails(sale)}
@@ -396,7 +417,7 @@ function ActionIcons({ sale, nowMs, syncing, onSync, onCopy, onDetails, classNam
  * Both are always in the DOM; only one is displayed at a time.
  */
 const GRID_COLS =
-  'md:grid-cols-[28px_minmax(0,1fr)_132px_88px_60px_60px_92px_52px_116px]'
+  'md:grid-cols-[28px_minmax(0,1fr)_132px_88px_60px_60px_92px_52px_152px]'
 
 function SessionRow({
   sale,
@@ -413,6 +434,8 @@ function SessionRow({
   autoRenew,
   onAutoRenew,
   renewAttempt,
+  isTemplate,
+  onSetTemplate,
 }) {
   const { t } = useTranslation()
   const { date, range, nextDay } = slotRange(sale)
@@ -472,6 +495,8 @@ function SessionRow({
           onSync={onSync}
           onCopy={onCopy}
           onDetails={onDetails}
+          isTemplate={isTemplate}
+          onSetTemplate={onSetTemplate}
           className="justify-end"
         />
       </div>
@@ -514,6 +539,8 @@ function SessionRow({
             onSync={onSync}
             onCopy={onCopy}
             onDetails={onDetails}
+            isTemplate={isTemplate}
+            onSetTemplate={onSetTemplate}
           />
         </div>
       </div>
@@ -683,6 +710,27 @@ const RENEW_STATUS_CLS = {
   error: 'text-red-700',
 }
 
+// "Partial · 4/10 items" when the attempt recorded counts vs the template.
+function renewStatusText(t, attempt) {
+  const status = t(`flashDeals.autoRenew.status.${attempt.status}`)
+  if (attempt.template_item_count == null || attempt.enabled_item_count == null) return status
+  return `${status} · ${t('flashDeals.autoRenew.itemsOf', {
+    got: attempt.enabled_item_count,
+    total: attempt.template_item_count,
+  })}`
+}
+
+// Top reasons first, e.g. "Price not lowest (3); Stock too low (1)".
+function rejectionSummary(rejections, max = 3) {
+  const counts = new Map()
+  for (const r of rejections ?? []) counts.set(r.reason, (counts.get(r.reason) ?? 0) + 1)
+  return [...counts.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, max)
+    .map(([reason, n]) => `${reason} (${n})`)
+    .join('; ')
+}
+
 // Small marker on a session that auto-renew created. Its result is the copy's
 // own read-back verdict, recorded in flash_sale_renew_attempts.
 function RenewedMark({ attempt }) {
@@ -690,7 +738,7 @@ function RenewedMark({ attempt }) {
   if (!attempt) return null
   const label = t('flashDeals.autoRenew.badge', {
     when: formatDateTime(locale, attempt.created_at),
-    status: t(`flashDeals.autoRenew.status.${attempt.status}`),
+    status: renewStatusText(t, attempt),
   })
   return (
     <span title={label} aria-label={label} className={cn('shrink-0', RENEW_STATUS_CLS[attempt.status])}>
@@ -702,7 +750,7 @@ function RenewedMark({ attempt }) {
 // The switch is PER STORE (flash_sale_auto_renew): sessions are deleted 7 days
 // after they end, so a per-session flag would vanish with its session. Every
 // row of the store shows and flips the same setting.
-function AutoRenewRow({ sale, rule, attempt, onChange }) {
+function AutoRenewRow({ sale, rule, attempt, template, onChange, onSetTemplate }) {
   const { t, locale } = useTranslation()
   const enabled = !!rule?.enabled
   const paused = enabled && (rule?.consecutive_failures ?? 0) >= AUTO_RENEW_MAX_FAILURES
@@ -744,12 +792,83 @@ function AutoRenewRow({ sale, rule, attempt, onChange }) {
           {t('flashDeals.autoRenew.sessionRenewed', {
             when: formatDateTime(locale, attempt.created_at),
           })}{' '}
-          <span className={RENEW_STATUS_CLS[attempt.status]}>
-            {t(`flashDeals.autoRenew.status.${attempt.status}`)}
-          </span>
+          <span className={RENEW_STATUS_CLS[attempt.status]}>{renewStatusText(t, attempt)}</span>
         </p>
       )}
+      {attempt?.rejections?.length > 0 && (
+        <p className="mt-0.5 break-words text-[11px] text-yellow-700">
+          {t('flashDeals.autoRenew.skippedReasons', { reasons: rejectionSummary(attempt.rejections) })}
+        </p>
+      )}
+
+      <div className="mt-2 flex items-center justify-between gap-3">
+        <p className="min-w-0 text-[11px] text-gray-500">
+          {template
+            ? t('flashDeals.autoRenew.templateSummary', { count: template.item_count })
+            : t('flashDeals.autoRenew.templateNoneShort')}
+          {template && String(template.source_flash_sale_id) === String(sale.flash_sale_id) && (
+            <span className="ml-1 text-green-700">· {t('flashDeals.autoRenew.templateThis')}</span>
+          )}
+        </p>
+        <button
+          type="button"
+          onClick={() => onSetTemplate(sale)}
+          className="flex shrink-0 items-center gap-1 rounded-lg border border-[#E8E6E1] bg-white px-2 py-1 text-[11px] text-[#2563EB] hover:bg-[#2563EB]/5"
+        >
+          <Bookmark className="h-3.5 w-3.5" />
+          {t('flashDeals.autoRenew.templateSet')}
+        </button>
+      </div>
     </div>
+  )
+}
+
+/** Confirm step for "Set as auto-renew template". */
+function TemplateConfirmDialog({ sale, current, saving, onCancel, onConfirm }) {
+  const { t } = useTranslation()
+  return (
+    <Dialog open={!!sale} onOpenChange={(open) => !open && !saving && onCancel()}>
+      {/* bg-white: see SlotPickerDialog for why bg-popover is not used. */}
+      <DialogContent className="border border-[#E8E6E1] bg-white p-4 shadow-xl sm:max-w-md">
+        <DialogHeader>
+          <DialogTitle className="text-sm text-[#1F2937]">
+            {t('flashDeals.autoRenew.templateConfirmTitle')}
+          </DialogTitle>
+          <DialogDescription className="text-xs text-[#6B7280]">
+            {sale &&
+              t('flashDeals.autoRenew.templateConfirmBody', {
+                store: sale.stores?.shop_name ?? '',
+                slot: slotLabel(sale),
+                count: sale.item_count ?? '?',
+              })}
+          </DialogDescription>
+        </DialogHeader>
+        {current && (
+          <p className="text-xs text-[#6B7280]">
+            {t('flashDeals.autoRenew.templateConfirmReplace', { count: current.item_count })}
+          </p>
+        )}
+        <div className="mt-2 flex justify-end gap-2">
+          <button
+            type="button"
+            onClick={onCancel}
+            disabled={saving}
+            className="rounded-xl border border-[#E8E6E1] bg-white px-4 py-2 text-sm text-[#1F2937] disabled:opacity-50"
+          >
+            {t('flashDeals.autoRenew.templateCancel')}
+          </button>
+          <button
+            type="button"
+            onClick={onConfirm}
+            disabled={saving}
+            className="flex items-center gap-1.5 rounded-xl bg-[#2563EB] px-4 py-2 text-sm font-medium text-white active:bg-[#2563EB]/90 disabled:opacity-60"
+          >
+            {saving && <Loader2 className="h-4 w-4 animate-spin" />}
+            {t('flashDeals.autoRenew.templateConfirm')}
+          </button>
+        </div>
+      </DialogContent>
+    </Dialog>
   )
 }
 
@@ -1478,7 +1597,7 @@ function CopySheet({
 }
 
 export default function FlashDeals() {
-  const { t } = useTranslation()
+  const { t, locale } = useTranslation()
   const [sales, setSales] = useState([])
   const [loading, setLoading] = useState(true)
   const [tab, setTab] = useState('ongoing')
@@ -1509,23 +1628,40 @@ export default function FlashDeals() {
   // only by the cron (api/_lib/flashAutoRenew.js).
   const [renewRules, setRenewRules] = useState({})
   const [renewAttempts, setRenewAttempts] = useState({})
+  // Auto-renew template per store (flash_sale_renew_templates): what every
+  // auto-renew copies. Summary only; the variant list stays server-side.
+  const [renewTemplates, setRenewTemplates] = useState({})
+  const [templateConfirmSale, setTemplateConfirmSale] = useState(null)
+  const [savingTemplate, setSavingTemplate] = useState(false)
 
   const fetchRenewState = useCallback(async () => {
     // Sessions are kept 7 days after they end; 10 days of attempts covers them.
     const since = new Date(Date.now() - 10 * 24 * 3_600_000).toISOString()
-    const [rulesRes, attemptsRes] = await Promise.all([
-      supabase
-        .from('flash_sale_auto_renew')
-        .select('store_id, enabled, consecutive_failures, last_run_at, last_status, last_message'),
+    const attemptsQuery = (columns) =>
       selectAllPaged('flashDeals.renewAttempts', (from, to) =>
         supabase
           .from('flash_sale_renew_attempts')
-          .select('flash_sale_id, status, created_at')
+          .select(columns)
           .not('flash_sale_id', 'is', null)
           .gte('created_at', since)
           .range(from, to)
+      )
+    const [rulesRes, attemptsFull, templatesRes] = await Promise.all([
+      supabase
+        .from('flash_sale_auto_renew')
+        .select('store_id, enabled, consecutive_failures, last_run_at, last_status, last_message'),
+      attemptsQuery(
+        'flash_sale_id, status, created_at, template_item_count, enabled_item_count, rejections'
       ),
+      supabase
+        .from('flash_sale_renew_templates')
+        .select('store_id, source_flash_sale_id, item_count, model_count, set_by, updated_at'),
     ])
+    // Before supabase/flash_auto_renew_template_migration.sql the count
+    // columns don't exist; fall back to the old columns so badges still show.
+    const attemptsRes = attemptsFull.error
+      ? await attemptsQuery('flash_sale_id, status, created_at')
+      : attemptsFull
     if (rulesRes.error) console.error('[flash-deals] auto-renew rules load failed', rulesRes.error)
     else setRenewRules(Object.fromEntries((rulesRes.data ?? []).map((r) => [r.store_id, r])))
     if (attemptsRes.error) console.error('[flash-deals] auto-renew attempts load failed', attemptsRes.error)
@@ -1533,6 +1669,8 @@ export default function FlashDeals() {
       setRenewAttempts(
         Object.fromEntries((attemptsRes.data ?? []).map((a) => [String(a.flash_sale_id), a]))
       )
+    if (templatesRes.error) console.warn('[flash-deals] auto-renew templates load failed', templatesRes.error)
+    else setRenewTemplates(Object.fromEntries((templatesRes.data ?? []).map((r) => [r.store_id, r])))
   }, [])
 
   const handleAutoRenew = useCallback(
@@ -1545,6 +1683,7 @@ export default function FlashDeals() {
       // Saved by the server (service role, checks the store is ours): the
       // browser is read-only on flash_sale_auto_renew.
       let error = null
+      let template = null
       try {
         const {
           data: { session },
@@ -1556,10 +1695,13 @@ export default function FlashDeals() {
             Authorization: `Bearer ${session.access_token}`,
             'Content-Type': 'application/json',
           },
-          body: JSON.stringify({ store_id: storeId, enabled: next }),
+          // Switching ON saves this session's full product list as the
+          // store's auto-renew template.
+          body: JSON.stringify({ store_id: storeId, enabled: next, ...(next ? { source_row_id: sale.id } : {}) }),
         })
         const data = await res.json().catch(() => ({}))
         if (!res.ok || !data.success) throw new Error(data.error ?? `HTTP ${res.status}`)
+        template = data.template ?? null
       } catch (err) {
         error = err
       }
@@ -1567,16 +1709,48 @@ export default function FlashDeals() {
         console.error('[flash-deals] auto-renew save failed', error)
         toast.error(`${t('flashDeals.autoRenew.saveFailed')} ${error.message}`)
       } else {
+        const store = sale.stores?.shop_name ?? ''
         toast.success(
-          t(next ? 'flashDeals.autoRenew.onToast' : 'flashDeals.autoRenew.offToast', {
-            store: sale.stores?.shop_name ?? '',
-          })
+          next && template
+            ? t('flashDeals.autoRenew.onToastTemplate', { store, count: template.item_count })
+            : t(next ? 'flashDeals.autoRenew.onToast' : 'flashDeals.autoRenew.offToast', { store })
         )
       }
       fetchRenewState()
     },
     [t, fetchRenewState]
   )
+
+  // "Set as auto-renew template", after the confirm dialog.
+  const handleSetTemplate = useCallback(async () => {
+    const sale = templateConfirmSale
+    if (!sale) return
+    setSavingTemplate(true)
+    try {
+      const {
+        data: { session },
+      } = await supabase.auth.getSession()
+      if (!session) throw new Error('not logged in')
+      const res = await fetch(apiUrl('/api/shopee/copy-flash-sale?action=renew-template'), {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${session.access_token}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({ source_row_id: sale.id }),
+      })
+      const data = await res.json().catch(() => ({}))
+      if (!res.ok || !data.success) throw new Error(data.error ?? `HTTP ${res.status}`)
+      toast.success(t('flashDeals.autoRenew.templateSaved', { count: data.template?.item_count ?? 0 }))
+      setTemplateConfirmSale(null)
+    } catch (err) {
+      console.error('[flash-deals] template save failed', err)
+      toast.error(`${t('flashDeals.autoRenew.templateSaveFailed')} ${err.message}`)
+    } finally {
+      setSavingTemplate(false)
+      fetchRenewState()
+    }
+  }, [templateConfirmSale, t, fetchRenewState])
 
   // Re-render every 30s so countdowns stay honest without refetching.
   useEffect(() => {
@@ -1972,6 +2146,19 @@ export default function FlashDeals() {
   const rejectedCount = openItems.filter((i) => i.status === 4 || i.status === 5).length
   const visible = grouped[tab] ?? []
 
+  // One line per store that has auto-renew on or a template saved.
+  const templateStores = useMemo(() => {
+    const names = new Map(sales.map((s) => [s.store_id, s.stores?.shop_name ?? t('flashDeals.unknownStore')]))
+    const ids = new Set([
+      ...Object.keys(renewTemplates),
+      ...Object.values(renewRules).filter((r) => r.enabled).map((r) => r.store_id),
+    ])
+    return [...ids]
+      .filter((id) => names.has(id))
+      .map((id) => ({ storeId: id, name: names.get(id), template: renewTemplates[id] ?? null }))
+      .sort((a, b) => a.name.localeCompare(b.name))
+  }, [sales, renewTemplates, renewRules, t])
+
   const toggleSelect = useCallback((id, next) => {
     setSelectedIds((prev) => {
       const out = new Set(prev)
@@ -1991,6 +2178,27 @@ export default function FlashDeals() {
       <div className="mx-4 my-3 rounded-2xl border border-[#2563EB]/30 bg-[#2563EB]/10 p-3">
         <p className="text-xs text-[#2563EB]">ℹ️ {t('flashDeals.monitoringNote')}</p>
       </div>
+
+      {templateStores.length > 0 && (
+        <div className="mx-4 mb-3 rounded-2xl border border-[#E8E6E1] bg-white p-3">
+          <p className="mb-1 flex items-center gap-1.5 text-xs font-medium text-[#1F2937]">
+            <Bookmark className="h-3.5 w-3.5 text-gray-400" />
+            {t('flashDeals.autoRenew.templateStripTitle')}
+          </p>
+          {templateStores.map(({ storeId, name, template }) => (
+            <p key={storeId} className="text-[11px] text-[#6B7280]">
+              {template
+                ? t('flashDeals.autoRenew.templateStrip', {
+                    store: name,
+                    count: template.item_count,
+                    id: template.source_flash_sale_id ?? '—',
+                    when: formatDateTime(locale, template.updated_at),
+                  })
+                : t('flashDeals.autoRenew.templateNone', { store: name })}
+            </p>
+          ))}
+        </div>
+      )}
 
       <div className="px-4">
         <Tabs value={tab} onValueChange={setTab}>
@@ -2081,6 +2289,11 @@ export default function FlashDeals() {
                   autoRenew={!!renewRules[sale.store_id]?.enabled}
                   onAutoRenew={(next) => handleAutoRenew(sale, next)}
                   renewAttempt={renewAttempts[String(sale.flash_sale_id)]}
+                  isTemplate={
+                    String(renewTemplates[sale.store_id]?.source_flash_sale_id ?? '') ===
+                    String(sale.flash_sale_id)
+                  }
+                  onSetTemplate={setTemplateConfirmSale}
                 />
 
                 {expandedId === sale.id && (
@@ -2149,7 +2362,9 @@ export default function FlashDeals() {
                 sale={openSale}
                 rule={renewRules[openSale.store_id]}
                 attempt={renewAttempts[String(openSale.flash_sale_id)]}
+                template={renewTemplates[openSale.store_id]}
                 onChange={(next) => handleAutoRenew(openSale, next)}
+                onSetTemplate={setTemplateConfirmSale}
               />
             )}
             {loadingItemsFor === openSaleId ? (
@@ -2178,6 +2393,14 @@ export default function FlashDeals() {
           </div>
         </SheetContent>
       </Sheet>
+
+      <TemplateConfirmDialog
+        sale={templateConfirmSale}
+        current={templateConfirmSale ? renewTemplates[templateConfirmSale.store_id] : null}
+        saving={savingTemplate}
+        onCancel={() => setTemplateConfirmSale(null)}
+        onConfirm={handleSetTemplate}
+      />
 
       <CopySheet
         open={!!copySale}

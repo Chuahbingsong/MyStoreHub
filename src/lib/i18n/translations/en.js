@@ -293,7 +293,7 @@ export default {
     title: 'Flash Deals',
     subtitle: 'Shopee flash sale sessions',
     monitoringNote:
-      "Turn on Auto-renew for a store and MyStore Hub keeps its next 24 hours of slots booked by copying its newest session, so BigSeller isn't needed for this. Copy books a slot by hand. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
+      "Turn on Auto-renew for a store and MyStore Hub keeps its next 24 hours of slots booked by copying its auto-renew template (the full product list), so BigSeller isn't needed for this. Copy books a slot by hand. Shopee doesn't report units sold, so quota is the allocated amount, not stock left.",
     copyDisabledHint: 'Copy is coming soon — pending the 2 Aug slot-ownership test',
     // Tab labels. The tab KEYS (ongoing/upcoming/expired) are stable and come
     // from liveState(); only these labels change with the locale.
@@ -373,7 +373,7 @@ export default {
       short: 'Auto-renew',
       title: 'Auto-renew {{store}}',
       description:
-        "Keeps the next 24 hours of Shopee slots booked with this store's newest session (same variants and prices). Books one slot per sync run.",
+        "Keeps the next 24 hours of Shopee slots booked by copying this store's auto-renew template (its full product list, same prices). Books one slot per sync run.",
       lastRun: 'Last run {{when}} ·',
       neverRun: 'Not run yet',
       paused: 'Paused after {{count}} failures in a row. Switch off and on again to resume.',
@@ -382,6 +382,25 @@ export default {
       onToast: 'Auto-renew on for {{store}}',
       offToast: 'Auto-renew off for {{store}}',
       saveFailed: 'Could not save the auto-renew setting.',
+      onToastTemplate: 'Auto-renew on for {{store}} · template: {{count}} items',
+      itemsOf: '{{got}}/{{total}} items',
+      skippedReasons: 'Skipped in this session only: {{reasons}}',
+      templateSet: 'Set as auto-renew template',
+      templateCurrent: 'This session is the auto-renew template',
+      templateThis: 'this session',
+      templateSummary: 'Auto-renew template: {{count}} items',
+      templateNoneShort: 'No auto-renew template yet',
+      templateStripTitle: 'Auto-renew templates',
+      templateStrip: '{{store}}: {{count}} items · from session {{id}} · set {{when}}',
+      templateNone: '{{store}}: no template yet. Use "Set as auto-renew template" on a session.',
+      templateConfirmTitle: 'Set as auto-renew template?',
+      templateConfirmBody:
+        "Auto-renew for {{store}} will copy the full product list of the {{slot}} session ({{count}} items) into every new session. Items Shopee rejects are skipped for that session only and stay in the template.",
+      templateConfirmReplace: 'This replaces the current template ({{count}} items).',
+      templateConfirm: 'Set as template',
+      templateCancel: 'Cancel',
+      templateSaved: 'Auto-renew template saved: {{count}} items',
+      templateSaveFailed: 'Could not save the auto-renew template.',
       status: {
         pending: 'In progress',
         success: 'Success',
