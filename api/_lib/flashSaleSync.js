@@ -148,6 +148,7 @@ export async function syncFlashSaleSlots(store, options = {}) {
 async function fetchFlashSaleList(store, type, { deadline, stopBefore = null }) {
   const sales = [];
   let offset = 0;
+  let reachedEnd = false;
 
   while (Date.now() < deadline && offset <= 1000 - LIST_PAGE_LIMIT) {
     const data = await flashSaleGet(store, '/api/v2/shop_flash_sale/get_shop_flash_sale_list', {
@@ -157,7 +158,10 @@ async function fetchFlashSaleList(store, type, { deadline, stopBefore = null }) 
     });
 
     const page = data.response?.flash_sale_list ?? [];
-    if (page.length === 0) break;
+    if (page.length === 0) {
+      reachedEnd = true;
+      break;
+    }
 
     // Newest-first ordering lets an expired-window scan bail as soon as it
     // walks past the cutoff instead of paging the full ~3000-row history.
@@ -169,19 +173,45 @@ async function fetchFlashSaleList(store, type, { deadline, stopBefore = null }) 
       }
       sales.push(sale);
     }
-    if (hitCutoff) break;
-
-    if (page.length < LIST_PAGE_LIMIT) break;
+    if (hitCutoff || page.length < LIST_PAGE_LIMIT) {
+      reachedEnd = true;
+      break;
+    }
     offset += LIST_PAGE_LIMIT;
   }
 
+  // Only the session rows are upserted from this list (nothing is pruned on
+  // its basis), so a short read is not destructive; say so instead of hiding it.
+  if (!reachedEnd) {
+    console.warn(`[flash-sale] [${store.id}] type=${type} list stopped at offset ${offset} (time or offset cap)`);
+  }
   return sales;
 }
 
 /**
- * Pages get_shop_flash_sale_items for one session. Returns the flattened model
- * rows joined to their item_info (name + image live on item_info, price and
- * stock on models).
+ * Paging rule shared by every get_shop_flash_sale_items loop (sync + copy
+ * read-back). Shopee pages by ITEM; total_count is the item total. Keep going
+ * until an empty page, total_count reached, or (when Shopee omits total_count)
+ * a short page.
+ */
+export function hasMoreItemPages(pageLength, limit, seenItems, totalCount) {
+  if (pageLength === 0) return false;
+  if (totalCount != null) return seenItems < totalCount;
+  return pageLength >= limit;
+}
+
+// Hard stop for a runaway loop (Shopee repeating a page): 40 x 50 = 2000
+// items, ~10x the largest session observed.
+const MAX_ITEM_PAGES = 40;
+
+/**
+ * Pages get_shop_flash_sale_items for one session, to the LAST page. Returns
+ * the flattened model rows joined to their item_info (name + image live on
+ * item_info, price and stock on models).
+ *
+ * Throws if it cannot read every page (deadline or page cap). It must never
+ * hand back a cut-short list: persistItems prunes every stored variant that
+ * is not in the list, so a partial read would delete real items.
  */
 async function fetchFlashSaleItems(store, flashSaleId, { deadline }) {
   const models = [];
@@ -189,7 +219,13 @@ async function fetchFlashSaleItems(store, flashSaleId, { deadline }) {
   let offset = 0;
   let totalCount = null;
 
-  while (Date.now() < deadline) {
+  for (let page = 0; ; page += 1) {
+    if (Date.now() >= deadline || page >= MAX_ITEM_PAGES) {
+      throw new Error(
+        `item list incomplete for fs=${flashSaleId}: stopped after ${itemInfoById.size}` +
+          `${totalCount != null ? `/${totalCount}` : ''} item(s)`
+      );
+    }
     const data = await flashSaleGet(store, '/api/v2/shop_flash_sale/get_shop_flash_sale_items', {
       flash_sale_id: flashSaleId,
       offset,
@@ -198,14 +234,14 @@ async function fetchFlashSaleItems(store, flashSaleId, { deadline }) {
 
     const resp = data.response ?? {};
     totalCount = resp.total_count ?? totalCount;
+    const pageInfo = resp.item_info ?? [];
 
-    for (const info of resp.item_info ?? []) {
+    for (const info of pageInfo) {
       itemInfoById.set(String(info.item_id), info);
     }
     models.push(...(resp.models ?? []));
 
-    const seenItems = itemInfoById.size;
-    if (totalCount == null || seenItems >= totalCount || (resp.item_info ?? []).length === 0) break;
+    if (!hasMoreItemPages(pageInfo.length, ITEM_PAGE_LIMIT, itemInfoById.size, totalCount)) break;
     offset += ITEM_PAGE_LIMIT;
   }
 
@@ -417,15 +453,18 @@ export async function syncOneFlashSale(store, flashSaleId, options = {}) {
   let engagement = null;
   try {
     const listType = session.type ?? TYPE_ONGOING;
-    const listData = await flashSaleGet(
-      freshStore,
-      '/api/v2/shop_flash_sale/get_shop_flash_sale_list',
-      { type: listType, offset: 0, limit: LIST_PAGE_LIMIT }
-    );
-    engagement =
-      (listData.response?.flash_sale_list ?? []).find(
-        (s) => String(s.flash_sale_id) === String(flashSaleId)
-      ) ?? null;
+    // Newest-first, so this is normally found on page 1; keep paging (up to
+    // Shopee's offset cap) rather than give up after one page.
+    for (let offset = 0; offset <= 1000 - LIST_PAGE_LIMIT && Date.now() < deadline; offset += LIST_PAGE_LIMIT) {
+      const listData = await flashSaleGet(
+        freshStore,
+        '/api/v2/shop_flash_sale/get_shop_flash_sale_list',
+        { type: listType, offset, limit: LIST_PAGE_LIMIT }
+      );
+      const page = listData.response?.flash_sale_list ?? [];
+      engagement = page.find((s) => String(s.flash_sale_id) === String(flashSaleId)) ?? null;
+      if (engagement || page.length < LIST_PAGE_LIMIT) break;
+    }
   } catch (err) {
     console.error(`[flash-sale] [${store.id}] engagement refresh failed for fs=${flashSaleId}:`, err.message);
   }

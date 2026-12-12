@@ -1,8 +1,9 @@
 import { generateSign, SHOPEE_PARTNER_ID, SHOPEE_API_BASE } from './shopee.js';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { ensureFreshToken } from './shopeeSync.js';
-import { flashSaleGet, recordCopiedSession } from './flashSaleSync.js';
+import { flashSaleGet, recordCopiedSession, hasMoreItemPages } from './flashSaleSync.js';
 import { selectAllPaged } from './supabaseSelect.js';
+import { templatePayload } from './flashRenewTemplate.js';
 
 // Flash Deals COPY — the only WRITE path to Shopee in this codebase.
 //
@@ -45,6 +46,8 @@ export const COPY_WINDOW_MS = 60_000;
 export const COPY_MAX_PER_WINDOW = 3;
 
 const READBACK_PAGE_LIMIT = 50; // same ceiling as the sync path
+// Time kept back for the read-back when adding item by item.
+const READBACK_RESERVE_MS = 4_000;
 
 function nowUnix() {
   return Math.floor(Date.now() / 1000);
@@ -126,7 +129,8 @@ export function buildCopyPayload(sourceItems) {
  * Pages get_shop_flash_sale_items for a freshly-written session. Separate from
  * the sync path's fetcher because this one only needs the model rows and must
  * page to completion — a short read here would be misreported as a partial
- * write.
+ * write. If the deadline cuts the paging short it THROWS (the copy is then
+ * reported as unverified) instead of returning a list that looks complete.
  */
 async function readBackModels(store, flashSaleId, { deadline }) {
   const models = [];
@@ -134,7 +138,10 @@ async function readBackModels(store, flashSaleId, { deadline }) {
   let offset = 0;
   let totalCount = null;
 
-  while (Date.now() < deadline) {
+  for (;;) {
+    if (Date.now() >= deadline) {
+      throw new Error(`read-back incomplete: time ran out after ${itemInfoById.size} item(s)`);
+    }
     const data = await flashSaleGet(store, '/api/v2/shop_flash_sale/get_shop_flash_sale_items', {
       flash_sale_id: flashSaleId,
       offset,
@@ -143,10 +150,11 @@ async function readBackModels(store, flashSaleId, { deadline }) {
 
     const resp = data.response ?? {};
     totalCount = resp.total_count ?? totalCount;
-    for (const info of resp.item_info ?? []) itemInfoById.set(String(info.item_id), info);
+    const pageInfo = resp.item_info ?? [];
+    for (const info of pageInfo) itemInfoById.set(String(info.item_id), info);
     models.push(...(resp.models ?? []));
 
-    if (totalCount == null || itemInfoById.size >= totalCount || (resp.item_info ?? []).length === 0) break;
+    if (!hasMoreItemPages(pageInfo.length, READBACK_PAGE_LIMIT, itemInfoById.size, totalCount)) break;
     offset += READBACK_PAGE_LIMIT;
   }
 
@@ -253,7 +261,7 @@ export function diffSentVsPersisted(payloadItems, persistedModels) {
  * Returns { status: 'success' | 'partial', ... } — never throws to signal a
  * partial write, because a thrown error would lose the diff.
  */
-export async function copyFlashSale(store, { sourceRowId, timeslotId }, options = {}) {
+export async function copyFlashSale(store, { sourceRowId, timeslotId, template = null }, options = {}) {
   if (!COPY_ENABLED) {
     throw new Error('Copy is disabled (COPY_ENABLED=false in api/_lib/flashSaleCopy.js)');
   }
@@ -265,7 +273,11 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
   // may safely retry such a slot later).
   let freshStore, source, payloadItems;
   try {
-    ({ freshStore, source, payloadItems } = await prepareCopy(store, sourceRowId, timeslotId, options.ownAttemptId ?? null));
+    ({ freshStore, source, payloadItems } = await prepareCopy(
+      store,
+      { sourceRowId, timeslotId, template },
+      options.ownAttemptId ?? null
+    ));
   } catch (err) {
     err.beforeShopeeWrite = true;
     throw err;
@@ -282,27 +294,19 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
   console.log(`[flash-copy] [${store.id}] created fs=${flashSaleId} on slot ${timeslotId}`);
 
   // ---- 2. add items (response is empty and proves nothing) ----
-  let addError = null;
-  try {
-    await flashSalePost(freshStore, '/api/v2/shop_flash_sale/add_shop_flash_sale_items', {
-      flash_sale_id: Number(flashSaleId),
-      items: payloadItems,
-    });
-  } catch (err) {
-    // Recorded, not rethrown: the add may still have applied partially, and
-    // the read-back below is the only way to find out. Reporting the throw
-    // alone would be exactly the silent-failure mode this whole path exists
-    // to avoid.
-    addError = err.message;
-    console.error(`[flash-copy] [${store.id}] add rejected for fs=${flashSaleId}:`, err.message);
-  }
+  // Template mode (auto-renew) adds item by item if Shopee refuses the batch,
+  // so one bad item costs only itself, for this session only.
+  const { addError, addFailures, sentItems } = await addItems(freshStore, store.id, flashSaleId, payloadItems, {
+    deadline,
+    perItemFallback: Boolean(template),
+  });
 
   // ---- 3. MANDATORY read-back + diff ----
   let diff;
   let readBack;
   try {
     readBack = await readBackModels(freshStore, flashSaleId, { deadline });
-    diff = diffSentVsPersisted(payloadItems, readBack.models);
+    diff = diffSentVsPersisted(sentItems, readBack.models);
   } catch (err) {
     // Without a read-back we simply do not know what landed. That is reported
     // as unverified — never as success.
@@ -319,14 +323,24 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
       flashSaleId: String(flashSaleId),
       timeslotId: String(timeslotId),
       sourceFlashSaleId: String(source.flash_sale_id),
-      sentCount: payloadItems.reduce((n, i) => n + i.models.length, 0),
+      sentCount: sentItems.reduce((n, i) => n + i.models.length, 0),
+      templateItemCount: payloadItems.length,
       addError,
       readBackError: err.message,
       recorded,
     };
   }
 
-  const status = addError && diff.status === 'success' ? 'partial' : diff.status;
+  const itemOutcome = itemOutcomes(payloadItems, readBack.models, addFailures);
+  // Template mode counts ITEMS: fewer live items than the template = partial.
+  // A manual copy keeps the strict per-variant verdict.
+  const status = template
+    ? itemOutcome.enabledItemCount < payloadItems.length
+      ? 'partial'
+      : 'success'
+    : addError && diff.status === 'success'
+      ? 'partial'
+      : diff.status;
 
   // ---- 4. record it locally so the page shows it now, not at the next sync ----
   const recorded = await recordQuietly(store, {
@@ -338,14 +352,19 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId }, options 
   });
 
   return {
-    status,
     flashSaleId: String(flashSaleId),
     timeslotId: String(timeslotId),
     sourceFlashSaleId: String(source.flash_sale_id),
     itemCount: payloadItems.length,
+    templateItemCount: payloadItems.length,
+    enabledItemCount: itemOutcome.enabledItemCount,
+    itemRejections: itemOutcome.rejections,
     addError,
     recorded,
     ...diff,
+    // After ...diff on purpose: diff carries its own per-variant status, and
+    // the verdict above (add error / template item count) must win over it.
+    status,
   };
 }
 
@@ -379,33 +398,19 @@ export function isMissingTable(error) {
  * source session + enabled items, and the slot-free guard. Any throw from here
  * means nothing reached Shopee.
  */
-async function prepareCopy(store, sourceRowId, timeslotId, ownAttemptId) {
+async function prepareCopy(store, { sourceRowId, timeslotId, template }, ownAttemptId) {
   const freshStore = await ensureFreshToken(store);
 
-  // ---- source ----
-  const { data: source, error: sourceError } = await supabaseAdmin
-    .from('flash_sales')
-    .select('id, store_id, flash_sale_id, start_time, end_time')
-    .eq('id', sourceRowId)
-    .eq('store_id', store.id)
-    .maybeSingle();
-  if (sourceError) throw new Error(`failed to load source session: ${sourceError.message}`);
-  if (!source) throw new Error('source session not found for this store');
-
-  const { data: sourceItems, error: itemsError } = await selectAllPaged(
-    `flashCopy.source[${sourceRowId}]`,
-    (from, to) =>
-      supabaseAdmin
-        .from('flash_sale_items')
-        .select('item_id, model_id, item_name, model_name, status, input_promotion_price, campaign_stock, purchase_limit')
-        .eq('flash_sale_row_id', sourceRowId)
-        .range(from, to)
-  );
-  if (itemsError) throw new Error(`failed to load source items: ${itemsError.message}`);
-
-  const payloadItems = buildCopyPayload(sourceItems ?? []);
-  if (payloadItems.length === 0) {
-    throw new Error('source session has no enabled items to copy');
+  let source;
+  let payloadItems;
+  if (template) {
+    // Auto-renew: the store's saved template, sent in full. Its source session
+    // may long since have been pruned; only its id is kept, for the logs.
+    source = { flash_sale_id: template.source_flash_sale_id ?? 'template' };
+    payloadItems = templatePayload(template.items ?? []);
+    if (payloadItems.length === 0) throw new Error('auto-renew template has no items');
+  } else {
+    ({ source, payloadItems } = await loadSourcePayload(store, sourceRowId));
   }
 
   // ---- guard: slot must be free for THIS store ----
@@ -450,17 +455,189 @@ async function prepareCopy(store, sourceRowId, timeslotId, ownAttemptId) {
   return { freshStore, source, payloadItems };
 }
 
+/** A manual copy's source: the session's ENABLED variants (buildCopyPayload). */
+async function loadSourcePayload(store, sourceRowId) {
+  const { data: source, error: sourceError } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, store_id, flash_sale_id, start_time, end_time')
+    .eq('id', sourceRowId)
+    .eq('store_id', store.id)
+    .maybeSingle();
+  if (sourceError) throw new Error(`failed to load source session: ${sourceError.message}`);
+  if (!source) throw new Error('source session not found for this store');
+
+  const { data: sourceItems, error: itemsError } = await selectAllPaged(
+    `flashCopy.source[${sourceRowId}]`,
+    (from, to) =>
+      supabaseAdmin
+        .from('flash_sale_items')
+        .select('item_id, model_id, item_name, model_name, status, input_promotion_price, campaign_stock, purchase_limit')
+        .eq('flash_sale_row_id', sourceRowId)
+        .range(from, to)
+  );
+  if (itemsError) throw new Error(`failed to load source items: ${itemsError.message}`);
+
+  const payloadItems = buildCopyPayload(sourceItems ?? []);
+  if (payloadItems.length === 0) {
+    throw new Error('source session has no enabled items to copy');
+  }
+  return { source, payloadItems };
+}
+
+/** Payload item as Shopee expects it (drops our own bookkeeping fields). */
+function toShopeeItem(item) {
+  return { item_id: item.item_id, purchase_limit: item.purchase_limit, models: item.models };
+}
+
+/**
+ * add_shop_flash_sale_items, returning what was sent and every per-item
+ * refusal Shopee named. Shopee's own `failed_items` list is read when present
+ * (it was empty on every success observed, but the field is documented).
+ *
+ * perItemFallback: if Shopee refuses the whole batch, add each item on its
+ * own; an item refused alone is retried once with only the variants that were
+ * live on the source (a sibling that was never in the deal can sink an item),
+ * then skipped. Skipped items are reported, never retried in this session.
+ */
+async function addItems(freshStore, storeId, flashSaleId, payloadItems, { deadline, perItemFallback }) {
+  const path = '/api/v2/shop_flash_sale/add_shop_flash_sale_items';
+  const addFailures = [];
+  const readFailed = (data) => {
+    for (const f of data?.response?.failed_items ?? []) {
+      const conditions = (f.unqualified_conditions ?? []).map((c) => c.unqualified_msg).filter(Boolean);
+      addFailures.push({
+        itemId: String(f.item_id),
+        modelId: f.model_id != null ? String(f.model_id) : null,
+        reason: conditions[0] || f.err_msg || f.fail_message || f.err_code || 'rejected',
+      });
+    }
+  };
+
+  try {
+    readFailed(
+      await flashSalePost(freshStore, path, {
+        flash_sale_id: Number(flashSaleId),
+        items: payloadItems.map(toShopeeItem),
+      })
+    );
+    return { addError: null, addFailures, sentItems: payloadItems };
+  } catch (err) {
+    // Recorded, not rethrown: the add may still have applied partially, and
+    // the read-back is the only way to find out. Reporting the throw alone
+    // would be exactly the silent-failure mode this whole path exists to avoid.
+    console.error(`[flash-copy] [${storeId}] add rejected for fs=${flashSaleId}:`, err.message);
+    if (!perItemFallback || !err.shopeeRejected) {
+      return { addError: err.message, addFailures, sentItems: payloadItems };
+    }
+  }
+
+  // ---- per-item fallback (template mode only) ----
+  const sentItems = [];
+  for (const item of payloadItems) {
+    if (Date.now() >= deadline - READBACK_RESERVE_MS) {
+      addFailures.push({ itemId: String(item.item_id), modelId: null, reason: 'not attempted: out of time' });
+      continue;
+    }
+    const enabledOnly = item.models.filter((m) => (item.enabledModelIds ?? []).includes(m.model_id));
+    const tries = [item];
+    if (enabledOnly.length > 0 && enabledOnly.length < item.models.length) tries.push({ ...item, models: enabledOnly });
+
+    let lastError = null;
+    for (const attempt of tries) {
+      try {
+        readFailed(
+          await flashSalePost(freshStore, path, { flash_sale_id: Number(flashSaleId), items: [toShopeeItem(attempt)] })
+        );
+        sentItems.push(attempt);
+        lastError = null;
+        break;
+      } catch (err) {
+        lastError = err.message;
+        if (!err.shopeeRejected) break; // network: state unknown, the read-back will tell
+      }
+    }
+    if (lastError) {
+      addFailures.push({ itemId: String(item.item_id), modelId: null, reason: lastError });
+      sentItems.push(item); // the read-back diff reports it as missing
+    }
+  }
+  const skipped = addFailures.length;
+  return {
+    addError: `batch refused; added item by item${skipped ? `, ${skipped} refused` : ''}`,
+    addFailures,
+    sentItems,
+  };
+}
+
+/**
+ * Pure: per-ITEM outcome of a copy. An item counts as live if at least one of
+ * its variants came back enabled. For every other item, one reason: Shopee's
+ * add refusal, else the read-back reject_reason, else its status, else "not
+ * added".
+ */
+export function itemOutcomes(payloadItems, persistedModels, addFailures = []) {
+  const MODEL_STATUS_NAME = { 0: 'disabled', 2: 'deleted', 4: 'system rejected', 5: 'manual rejected' };
+  const byItem = new Map();
+  for (const m of persistedModels ?? []) {
+    const key = String(m.item_id);
+    if (!byItem.has(key)) byItem.set(key, []);
+    byItem.get(key).push(m);
+  }
+  const failureByItem = new Map();
+  for (const f of addFailures) if (!failureByItem.has(f.itemId)) failureByItem.set(f.itemId, f.reason);
+
+  let enabledItemCount = 0;
+  const rejections = [];
+  for (const item of payloadItems) {
+    const itemId = String(item.item_id);
+    const sentModelIds = new Set(item.models.map((m) => String(m.model_id)));
+    // Only variants we sent: Shopee also lists unsent siblings as disabled.
+    const models = (byItem.get(itemId) ?? []).filter((m) => sentModelIds.has(String(m.model_id)));
+    if (models.some((m) => m.status === 1)) {
+      enabledItemCount += 1;
+      continue;
+    }
+    const withReason = models.find((m) => m.reject_reason);
+    const reason =
+      failureByItem.get(itemId) ??
+      withReason?.reject_reason ??
+      (models.length > 0 ? MODEL_STATUS_NAME[models[0].status] ?? `status ${models[0].status}` : 'not added');
+    rejections.push({ itemId, reason: String(reason) });
+  }
+  return { enabledItemCount, rejections };
+}
+
+/** Pure: the n most common rejection reasons, e.g. [{ reason, count }]. */
+export function topRejectionReasons(rejections, n = 3) {
+  const counts = new Map();
+  for (const r of rejections ?? []) counts.set(r.reason, (counts.get(r.reason) ?? 0) + 1);
+  return [...counts.entries()]
+    .map(([reason, count]) => ({ reason, count }))
+    .sort((a, b) => b.count - a.count || a.reason.localeCompare(b.reason))
+    .slice(0, n);
+}
+
 /**
  * One-line sync_logs detail for a copy result. Shared by the manual endpoint
  * and auto-renew so both read the same in the logs.
  */
 export function describeCopyResult(result) {
+  const items =
+    result.enabledItemCount != null && result.templateItemCount != null
+      ? `; items ${result.enabledItemCount}/${result.templateItemCount}`
+      : '';
+  // Every skipped item and why: the "skip for this session only" log.
+  const skipped = result.itemRejections?.length
+    ? `; skipped ${result.itemRejections.map((r) => `${r.itemId} (${r.reason})`).join(', ')}`
+    : '';
   if (result.status === 'success') {
-    return `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.persistedCount}/${result.sentCount} models`;
+    return `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.persistedCount}/${result.sentCount} models${items}`;
   }
   return (
     `fs=${result.flashSaleId} on slot ${result.timeslotId}: ${result.status.toUpperCase()} — ` +
     `${result.persistedCount ?? '?'}/${result.sentCount} models` +
+    items +
+    skipped +
     (result.missing?.length ? `; missing ${result.missing.map((m) => m.key).join(', ')}` : '') +
     (result.priceMismatches?.length ? `; price drift on ${result.priceMismatches.length}` : '') +
     (result.rejected?.length ? `; rejected ${result.rejected.length}` : '') +

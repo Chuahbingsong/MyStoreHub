@@ -3,6 +3,7 @@ import { acquireSyncLock, logSyncStart, logSyncComplete } from './shopeeSync.js'
 import {
   copyFlashSale,
   describeCopyResult,
+  topRejectionReasons,
   COPY_ENABLED,
   COPY_WINDOW_MS,
   COPY_MAX_PER_WINDOW,
@@ -10,6 +11,7 @@ import {
   isMissingTable,
 } from './flashSaleCopy.js';
 import { sendStorePush } from './pushNotify.js';
+import { loadTemplate, pickBestRecentSession, saveTemplateFromSession } from './flashRenewTemplate.js';
 
 // Flash Deals AUTO-RENEW: does from the cron what the user did by hand every
 // night from 09-20 to 12-07 (copy the store's current product set into the
@@ -22,6 +24,13 @@ import { sendStorePush } from './pushNotify.js';
 //               excluded) plus auto-renew attempts that hold a session but
 //               haven't been synced into flash_sales yet
 //   if booked < N: copy into the EARLIEST free slot (>= MIN_LEAD_MS away)
+//
+// WHAT IS COPIED: the store's auto-renew TEMPLATE (flash_sale_renew_templates,
+// see api/_lib/flashRenewTemplate.js), in full, every time. It used to be the
+// newest session's enabled variants, and since the newest session is usually
+// the last auto-renew, every rejected item was lost for good (10 -> 4 items).
+// A template item Shopee refuses is skipped for that session only. Fewer live
+// items than the template = PARTIAL, with a push naming the count and reasons.
 //
 // At most ONE copy per store per cron run (~10 min). Each copy is ~3 Shopee
 // calls, so this stays far below the per-shop limits, and after the first
@@ -53,12 +62,16 @@ const PUSH_COPY = {
   en: {
     fail: (n) => (n === 1 ? 'Auto-renew failed for 1 flash deal' : `Auto-renew failed for ${n} flash deals`),
     paused: (n) => `Auto-renew paused after ${n} failures`,
+    partial: (got, total) => `Auto-renew partial: ${got}/${total} items`,
   },
   'zh-CN': {
     fail: (n) => `${n} 个限时抢购自动续期失败`,
     paused: (n) => `连续 ${n} 次失败，自动续期已暂停`,
+    partial: (got, total) => `自动续期部分成功：${got}/${total} 个商品`,
   },
 };
+
+const PUSH_REASONS = 3;
 
 function pushCopy(locale) {
   return PUSH_COPY[locale] ?? PUSH_COPY.en;
@@ -69,6 +82,10 @@ function ms(iso) {
 }
 
 /**
+ * LEGACY, only until supabase/flash_auto_renew_template_migration.sql is
+ * applied (after that the template is always used). This is the source rule
+ * that caused the shrink: see the WHAT IS COPIED note at the top.
+ *
  * Newest session of this store that has enabled variants in flash_sale_items.
  * That is what the user copied by hand: every store runs one product set, and
  * a change made to the newest session then carries forward.
@@ -160,19 +177,54 @@ async function updateRule(storeId, patch) {
 
 // Push only when a run needs attention. A clean success stays quiet: it
 // still shows in the detail sheet's last-run line and the session badge.
-async function notify(store, outcome, failures) {
+// A PARTIAL session gets the count ("4/10 items") and the top reasons.
+async function notify(store, outcome, failures, result = null) {
   if (outcome === 'success') return;
   const name = store.shop_name ?? 'Shopee store';
   const paused = failures >= MAX_CONSECUTIVE_FAILURES;
+  const partial = outcome === 'partial' && result?.templateItemCount != null;
+  const reasons = partial
+    ? topRejectionReasons(result.itemRejections, PUSH_REASONS)
+        .map((r) => `${r.reason} (${r.count})`)
+        .join('; ')
+    : '';
   await sendStorePush(store, (locale) => {
     const copy = pushCopy(locale);
     return {
-      title: paused ? copy.paused(failures) : copy.fail(1),
-      body: `Shopee · ${name}`,
+      title: paused
+        ? copy.paused(failures)
+        : partial
+          ? copy.partial(result.enabledItemCount, result.templateItemCount)
+          : copy.fail(1),
+      body: `Shopee · ${name}${reasons ? ` — ${reasons}` : ''}`,
       url: '/flash-deals',
       tag: `flash-renew-fail-${store.id}`,
     };
   });
+}
+
+/**
+ * The store's template, creating it on first use from the session with the
+ * most items in the last 14 days (stores switched on before templates
+ * existed and missed the migration's backfill). Returns:
+ *   { template }            normal case
+ *   { template: null, legacy: true }  template table not installed yet
+ *   { template: null }      nothing to build one from
+ */
+async function resolveTemplate(storeId) {
+  let template;
+  try {
+    template = await loadTemplate(storeId);
+  } catch (err) {
+    if (isMissingTable(err)) return { template: null, legacy: true };
+    throw err;
+  }
+  if (template?.items?.length) return { template };
+
+  const best = await pickBestRecentSession(storeId);
+  if (!best) return { template: null };
+  await saveTemplateFromSession(storeId, best.id, 'auto');
+  return { template: await loadTemplate(storeId) };
 }
 
 /**
@@ -216,13 +268,18 @@ export async function autoRenewStore(store, options = {}) {
   if (!(await acquireSyncLock(store.id, SYNC_TYPE))) return { renewed: 0, skipped: 'locked' };
 
   const failures = rule.consecutive_failures ?? 0;
-  const source = await pickSource(store.id);
-  if (!source) {
-    const message = 'no session with enabled items to copy from';
+  const { template, legacy } = await resolveTemplate(store.id);
+  // Legacy path only while the template migration is not applied.
+  const source = legacy ? await pickSource(store.id) : null;
+  if (!template && !source) {
+    const message = legacy
+      ? 'no session with enabled items to copy from'
+      : 'no auto-renew template, and no session in the last 14 days to make one from';
     await updateRule(store.id, { last_status: 'error', last_message: message, consecutive_failures: failures + 1 });
     await notify(store, 'error', failures + 1);
     return { renewed: 0, outcome: 'error', error: message };
   }
+  const sourceFlashSaleId = String(template ? template.source_flash_sale_id : source.flash_sale_id);
 
   // ---- claim the slot BEFORE anything reaches Shopee ----
   const { data: attempt, error: claimError } = await supabaseAdmin
@@ -231,7 +288,7 @@ export async function autoRenewStore(store, options = {}) {
       store_id: store.id,
       timeslot_id: slotId,
       slot_start: slot.start_time,
-      source_flash_sale_id: String(source.flash_sale_id),
+      source_flash_sale_id: sourceFlashSaleId,
       status: 'pending',
     })
     .select('id')
@@ -245,11 +302,12 @@ export async function autoRenewStore(store, options = {}) {
   let outcome;
   let message;
   let flashSaleId = null;
+  let result = null;
 
   try {
-    const result = await copyFlashSale(
+    result = await copyFlashSale(
       store,
-      { sourceRowId: source.id, timeslotId: slotId },
+      template ? { template, timeslotId: slotId } : { sourceRowId: source.id, timeslotId: slotId },
       { deadline, ownAttemptId: attempt.id }
     );
     outcome = result.status; // success | partial | unverified
@@ -273,10 +331,14 @@ export async function autoRenewStore(store, options = {}) {
     const { error } = await supabaseAdmin.from('flash_sale_renew_attempts').delete().eq('id', attempt.id);
     if (error) console.error('[flash-renew] failed to release slot claim', attempt.id, error);
   } else {
-    const { error } = await supabaseAdmin
-      .from('flash_sale_renew_attempts')
-      .update({ status: outcome, flash_sale_id: flashSaleId, message, finished_at: new Date().toISOString() })
-      .eq('id', attempt.id);
+    const update = { status: outcome, flash_sale_id: flashSaleId, message, finished_at: new Date().toISOString() };
+    // Columns added by the template migration; the legacy path predates them.
+    if (template) {
+      update.template_item_count = result?.templateItemCount ?? null;
+      update.enabled_item_count = result?.enabledItemCount ?? null;
+      update.rejections = result?.itemRejections ?? null;
+    }
+    const { error } = await supabaseAdmin.from('flash_sale_renew_attempts').update(update).eq('id', attempt.id);
     if (error) console.error('[flash-renew] failed to record attempt', attempt.id, error);
   }
 
@@ -285,7 +347,7 @@ export async function autoRenewStore(store, options = {}) {
   const nextFailures =
     outcome === 'success' || outcome === 'partial' ? 0 : outcome === 'unverified' ? failures : failures + 1;
   await updateRule(store.id, { last_status: outcome, last_message: message, consecutive_failures: nextFailures });
-  await notify(store, outcome, nextFailures);
+  await notify(store, outcome, nextFailures, result);
 
   return {
     renewed: outcome === 'success' || outcome === 'partial' ? 1 : 0,

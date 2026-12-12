@@ -6,7 +6,9 @@ import {
   COPY_ENABLED,
   COPY_WINDOW_MS,
   COPY_MAX_PER_WINDOW,
+  isMissingTable,
 } from '../_lib/flashSaleCopy.js';
+import { saveTemplateFromSession } from '../_lib/flashRenewTemplate.js';
 import { withCors } from '../_lib/cors.js';
 
 // Copies one flash sale session into a free upcoming slot. This is the ONLY
@@ -51,6 +53,8 @@ async function handler(req, res) {
   // upsert, so the browser stays read-only on flash_sale_auto_renew. Writes
   // nothing to Shopee, so it sits before the Copy gate.
   if (req.query?.action === 'auto-renew') return handleAutoRenewSave(req, res, user);
+  // "Set as auto-renew template": local write only, nothing reaches Shopee.
+  if (req.query?.action === 'renew-template') return handleTemplateSave(req, res, user);
 
   // The gate, before anything can reach Shopee.
   if (!COPY_ENABLED) {
@@ -168,12 +172,16 @@ async function handler(req, res) {
 }
 
 /**
- * POST ?action=auto-renew  body { store_id, enabled }
+ * POST ?action=auto-renew  body { store_id, enabled, source_row_id? }
  * Turns a store's flash-deal auto-renew on or off. Switching ON also clears a
- * failure pause (consecutive_failures), which is the documented way to resume.
+ * failure pause (consecutive_failures), which is the documented way to resume,
+ * and saves the auto-renew TEMPLATE from source_row_id (the session whose
+ * switch was flipped): its FULL variant list, disabled / rejected ones
+ * included. If that cannot be saved the switch stays off, so auto-renew never
+ * runs on a template the user did not see.
  */
 async function handleAutoRenewSave(req, res, user) {
-  const { store_id: storeId, enabled } = req.body ?? {};
+  const { store_id: storeId, enabled, source_row_id: sourceRowId } = req.body ?? {};
   if (!storeId || typeof enabled !== 'boolean') {
     return res.status(400).json({ success: false, error: 'store_id and enabled (boolean) are required' });
   }
@@ -191,6 +199,22 @@ async function handleAutoRenewSave(req, res, user) {
   if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
   if (store.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
 
+  let template = null;
+  if (enabled && sourceRowId) {
+    try {
+      template = await saveTemplateFromSession(store.id, sourceRowId, 'auto-renew-on');
+    } catch (err) {
+      if (isMissingTable(err)) {
+        // Template migration not applied yet: the cron falls back to the old
+        // source rule, so switching on still works.
+        console.warn('[copy-flash-sale] flash_sale_renew_templates missing — run supabase/flash_auto_renew_template_migration.sql');
+      } else {
+        console.error('[copy-flash-sale] auto-renew: template save failed', err);
+        return res.status(422).json({ success: false, error: `Could not save the auto-renew template: ${err.message}` });
+      }
+    }
+  }
+
   const row = {
     store_id: store.id,
     enabled,
@@ -206,5 +230,52 @@ async function handleAutoRenewSave(req, res, user) {
     console.error('[copy-flash-sale] auto-renew: save failed', error);
     return res.status(500).json({ success: false, error: `Could not save auto-renew: ${error.message}` });
   }
-  return res.status(200).json({ success: true, rule });
+  return res.status(200).json({ success: true, rule, template });
+}
+
+/**
+ * POST ?action=renew-template  body { source_row_id }
+ * Replaces the store's auto-renew template with this session's full variant
+ * list. Does not change whether auto-renew is on.
+ */
+async function handleTemplateSave(req, res, user) {
+  const { source_row_id: sourceRowId } = req.body ?? {};
+  if (!sourceRowId) return res.status(400).json({ success: false, error: 'source_row_id is required' });
+
+  const { data: session, error: sessionError } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, store_id')
+    .eq('id', sourceRowId)
+    .maybeSingle();
+  if (sessionError) {
+    console.error('[copy-flash-sale] template: failed to load session', sessionError);
+    return res.status(500).json({ success: false, error: 'Failed to load session' });
+  }
+  if (!session) return res.status(404).json({ success: false, error: 'Session not found' });
+
+  const { data: store, error: storeError } = await supabaseAdmin
+    .from('stores')
+    .select('id, user_id')
+    .eq('id', session.store_id)
+    .eq('platform', 'shopee')
+    .maybeSingle();
+  if (storeError) {
+    console.error('[copy-flash-sale] template: failed to load store', storeError);
+    return res.status(500).json({ success: false, error: 'Failed to load store' });
+  }
+  if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
+  if (store.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
+
+  try {
+    const template = await saveTemplateFromSession(session.store_id, session.id, 'manual');
+    return res.status(200).json({ success: true, template });
+  } catch (err) {
+    if (isMissingTable(err)) {
+      return res
+        .status(503)
+        .json({ success: false, error: 'Auto-renew templates are not installed yet (database migration pending).' });
+    }
+    console.error('[copy-flash-sale] template: save failed', err);
+    return res.status(422).json({ success: false, error: err.message });
+  }
 }

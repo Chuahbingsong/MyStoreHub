@@ -267,7 +267,7 @@ export default {
     title: '限时秒杀',
     subtitle: 'Shopee 限时秒杀场次',
     monitoringNote:
-      '为店铺开启自动续期后，MyStore Hub 会复制该店铺最新的场次，保持未来 24 小时的时段都已预订，无需再用 BigSeller。也可以用"复制"手动预订时段。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
+      '为店铺开启自动续期后，MyStore Hub 会复制该店铺的自动续期模板（完整商品列表），保持未来 24 小时的时段都已预订，无需再用 BigSeller。也可以用"复制"手动预订时段。Shopee 不提供已售数量，因此配额指的是分配量，而非剩余库存。',
     copyDisabledHint: '复制功能即将推出 —— 有待 8 月 2 日时段归属测试结果',
     tabs: {
       ongoing: '进行中',
@@ -342,7 +342,7 @@ export default {
       short: '自动续期',
       title: '自动续期 {{store}}',
       description:
-        '用此店铺最新的场次（相同规格和价格）保持未来 24 小时的 Shopee 时段都已预订。每次同步最多预订一个时段。',
+        '复制此店铺的自动续期模板（完整商品列表，相同价格），保持未来 24 小时的 Shopee 时段都已预订。每次同步最多预订一个时段。',
       lastRun: '上次运行 {{when}} ·',
       neverRun: '尚未运行',
       paused: '连续 {{count}} 次失败，已暂停。关闭后再打开即可恢复。',
@@ -351,6 +351,25 @@ export default {
       onToast: '已为 {{store}} 开启自动续期',
       offToast: '已为 {{store}} 关闭自动续期',
       saveFailed: '无法保存自动续期设置。',
+      onToastTemplate: '已为 {{store}} 开启自动续期 · 模板：{{count}} 个商品',
+      itemsOf: '{{got}}/{{total}} 个商品',
+      skippedReasons: '仅在此场次跳过：{{reasons}}',
+      templateSet: '设为自动续期模板',
+      templateCurrent: '此场次是自动续期模板',
+      templateThis: '即此场次',
+      templateSummary: '自动续期模板：{{count}} 个商品',
+      templateNoneShort: '尚无自动续期模板',
+      templateStripTitle: '自动续期模板',
+      templateStrip: '{{store}}：{{count}} 个商品 · 来自场次 {{id}} · 设置于 {{when}}',
+      templateNone: '{{store}}：尚无模板。请在某个场次上点击“设为自动续期模板”。',
+      templateConfirmTitle: '设为自动续期模板？',
+      templateConfirmBody:
+        '{{store}} 的自动续期将把 {{slot}} 场次的完整商品列表（{{count}} 个商品）复制到每个新场次。被 Shopee 拒绝的商品只在该场次跳过，仍保留在模板中。',
+      templateConfirmReplace: '这将替换当前模板（{{count}} 个商品）。',
+      templateConfirm: '设为模板',
+      templateCancel: '取消',
+      templateSaved: '自动续期模板已保存：{{count}} 个商品',
+      templateSaveFailed: '无法保存自动续期模板。',
       status: {
         pending: '进行中',
         success: '成功',
