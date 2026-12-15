@@ -32,6 +32,9 @@ import {
   getExistingSubscription,
   enablePush,
   disablePush,
+  isNativeApp,
+  repairPushSubscription,
+  sendTestNotification,
 } from '@/lib/push'
 import { platformDisplayName } from '@/lib/orderDisplay'
 import { useTranslation } from '@/lib/i18n/I18nContext'
@@ -110,6 +113,8 @@ export default function Settings() {
   const [pushNeedsIosInstall] = useState(() => isIosNeedsInstall())
   const [pushEnabled, setPushEnabled] = useState(false)
   const [togglingPush, setTogglingPush] = useState(false)
+  const [nativeApp] = useState(() => isNativeApp())
+  const [testingPush, setTestingPush] = useState(false)
 
   const fetchStores = useCallback(async (userId) => {
     setLoadingStores(true)
@@ -350,6 +355,47 @@ export default function Settings() {
       })
       .catch(() => {})
   }, [pushSupported])
+
+  // Quietly repair this device's subscription (old VAPID key, or its server
+  // row missing) so a device that shows "on" really does get order alerts.
+  useEffect(() => {
+    if (!pushSupported || !user?.id) return
+    repairPushSubscription(user.id).catch(() => {})
+  }, [pushSupported, user?.id])
+
+  async function handleTestPush() {
+    setTestingPush(true)
+    try {
+      const { ok, devices, thisDevice } = await sendTestNotification()
+      if (!ok) {
+        toast.error(t('settings.push.testError'))
+        return
+      }
+      if (!thisDevice) {
+        toast.error(t('settings.push.testNotRegistered'))
+      } else if (thisDevice.ok) {
+        toast.success(t('settings.push.testSent'))
+      } else {
+        toast.error(
+          t('settings.push.testFailed', { code: String(thisDevice.statusCode ?? '?') })
+        )
+      }
+      const others = devices.filter((d) => !d.thisDevice)
+      if (others.length > 0) {
+        const failedOthers = others.filter((d) => !d.ok).length
+        toast(
+          t('settings.push.testOthers', {
+            total: String(others.length),
+            failed: String(failedOthers),
+          })
+        )
+      }
+    } catch {
+      toast.error(t('settings.push.testError'))
+    } finally {
+      setTestingPush(false)
+    }
+  }
 
   async function handleTogglePush() {
     if (!user?.id) return
@@ -981,9 +1027,27 @@ export default function Settings() {
               />
             ) : null}
           </div>
+          {pushSupported && pushEnabled && (
+            <div className="mt-3">
+              <Button
+                variant="outline"
+                size="sm"
+                disabled={testingPush}
+                onClick={handleTestPush}
+              >
+                {testingPush && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+                {t('settings.push.testButton')}
+              </Button>
+              <p className="mt-2 text-xs text-[#6B7280]">{t('settings.push.testHint')}</p>
+            </div>
+          )}
           {!pushSupported && (
             <p className="mt-3 rounded-lg bg-[#F9FAFB] px-3 py-2 text-xs text-[#6B7280]">
-              {pushNeedsIosInstall ? t('settings.push.iosHint') : t('settings.push.unsupported')}
+              {nativeApp
+                ? t('settings.push.apkHint')
+                : pushNeedsIosInstall
+                  ? t('settings.push.iosHint')
+                  : t('settings.push.unsupported')}
             </p>
           )}
         </div>

@@ -6,7 +6,9 @@
 // down. Settings.jsx owns the Supabase read/write and the toggle UI.
 
 import { supabase } from '@/lib/supabase'
+import { Capacitor } from '@capacitor/core'
 import { getLocale } from '@/lib/preferences'
+import { apiUrl } from '@/lib/apiBase'
 
 const VAPID_PUBLIC_KEY = import.meta.env.VITE_VAPID_PUBLIC_KEY
 
@@ -37,6 +39,17 @@ export function isIosNeedsInstall() {
     window.matchMedia?.('(display-mode: standalone)').matches ||
     window.navigator.standalone === true
   return isIos && !isStandalone && !isPushSupported()
+}
+
+// True inside the Capacitor Android APK. Its WebView has no Push API, so this
+// device can only get notifications through Chrome (or the Chrome-installed
+// web app) — Settings says so instead of a generic "unsupported" line.
+export function isNativeApp() {
+  try {
+    return Capacitor.isNativePlatform()
+  } catch {
+    return false
+  }
 }
 
 // VAPID public keys are transmitted as base64url; PushManager wants a Uint8Array.
@@ -163,5 +176,100 @@ export async function disablePush() {
   } catch (err) {
     console.error('[push] disable failed', err)
     return { ok: false }
+  }
+}
+
+function bytesToBase64Url(buffer) {
+  const bytes = new Uint8Array(buffer)
+  let binary = ''
+  for (let i = 0; i < bytes.length; i += 1) binary += String.fromCharCode(bytes[i])
+  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '')
+}
+
+async function saveSubscription(userId, subscription) {
+  const json = subscription.toJSON()
+  return supabase.from('push_subscriptions').upsert(
+    {
+      user_id: userId,
+      endpoint: subscription.endpoint,
+      p256dh: json.keys?.p256dh,
+      auth: json.keys?.auth,
+      user_agent: navigator.userAgent,
+      locale: getLocale(),
+    },
+    { onConflict: 'endpoint' }
+  )
+}
+
+/**
+ * Self-heal for a device that already has notifications turned on. Called when
+ * Settings opens. Two silent failure modes it repairs:
+ *  - the browser subscription was made with an older VAPID key than the one
+ *    the server now signs with (push service answers 403 forever): drop it and
+ *    subscribe again with the current key;
+ *  - the server row is missing (database move, or the server pruned it): save
+ *    it again.
+ * Needs permission already granted; never prompts. Returns the endpoint now in
+ * use, or null.
+ */
+export async function repairPushSubscription(userId) {
+  if (!userId || !isPushSupported() || !VAPID_PUBLIC_KEY) return null
+  if (Notification.permission !== 'granted') return null
+  try {
+    const registration = await getRegistration()
+    let subscription = await registration.pushManager.getSubscription()
+    if (!subscription) return null
+
+    const usedKey = subscription.options?.applicationServerKey
+    const keyMatches = !usedKey || bytesToBase64Url(usedKey) === VAPID_PUBLIC_KEY.replace(/=+$/, '')
+    if (!keyMatches) {
+      const oldEndpoint = subscription.endpoint
+      await supabase.from('push_subscriptions').delete().eq('endpoint', oldEndpoint)
+      await subscription.unsubscribe().catch(() => {})
+      subscription = await registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey: urlBase64ToUint8Array(VAPID_PUBLIC_KEY),
+      })
+      console.warn('[push] subscription was made with an old key, renewed it')
+    }
+
+    const { error } = await saveSubscription(userId, subscription)
+    if (error) console.error('[push] failed to re-save subscription', error)
+    return subscription.endpoint
+  } catch (err) {
+    console.error('[push] repair failed', err)
+    return null
+  }
+}
+
+/**
+ * Settings' "Send test notification". Returns { ok, devices, thisDevice } where
+ * devices is every device of this account with its result, and thisDevice is
+ * this browser's entry (null if this browser isn't registered).
+ */
+export async function sendTestNotification() {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession()
+  if (!session) return { ok: false, devices: [], thisDevice: null }
+
+  const endpoint = await getExistingSubscription()
+    .then((sub) => sub?.endpoint ?? null)
+    .catch(() => null)
+
+  const res = await fetch(apiUrl('/api/tiktok?action=test-push'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({ endpoint }),
+  })
+  const data = await res.json().catch(() => ({}))
+  const devices = data.devices ?? []
+  return {
+    ok: res.ok && data.success === true,
+    devices,
+    thisDevice: devices.find((d) => d.thisDevice) ?? null,
   }
 }
