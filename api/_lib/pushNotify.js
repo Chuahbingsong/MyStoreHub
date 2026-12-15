@@ -112,45 +112,92 @@ function cancelPayload(storeName, count, locale, tag) {
   };
 }
 
+// Status codes that mean "this subscription can never work again".
+//   404/410: the push service says the endpoint is gone (always pruned).
+//   400/403: the subscription was made with a different VAPID key than the one
+//            we sign with (FCM answers 403 "the key in the authorization header
+//            does not correspond to the sender ID used to subscribe this user").
+//            Only pruned when another device in the SAME send was delivered —
+//            that proves our own keys are fine, so the fault is the
+//            subscription's. Before this, such a row stayed forever and logged
+//            "1 failed" on every single order.
+const GONE_STATUS = new Set([404, 410]);
+const KEY_MISMATCH_STATUS = new Set([400, 403]);
+
+function shortReason(reason) {
+  const raw = reason?.body || reason?.message || String(reason ?? '');
+  return String(raw).replace(/\s+/g, ' ').trim().slice(0, 90);
+}
+
 // Sends one logical notification to every subscription for the user, formatting
 // the payload per-subscription so each device gets its own locale. Returns the
-// set of subscription ids whose endpoint is gone (HTTP 410/404) so the caller
-// can delete them — a dead device must not error every cycle forever.
+// set of subscription ids that can never work again (see GONE_STATUS /
+// KEY_MISMATCH_STATUS) so the caller can delete them, plus a per-device result
+// list so failures are visible in sync_logs and the Settings test button.
 async function sendToSubscriptions(subscriptions, makePayload) {
   const goneSubscriptionIds = new Set();
+  const results = [];
   let delivered = 0;
   let failed = 0;
 
-  const results = await Promise.allSettled(
+  const settled = await Promise.allSettled(
     subscriptions.map((sub) =>
       webpush.sendNotification(
         {
           endpoint: sub.endpoint,
           keys: { p256dh: sub.p256dh, auth: sub.auth },
         },
-        JSON.stringify(makePayload(sub.locale || 'en'))
+        JSON.stringify(makePayload(sub.locale || 'en')),
+        { TTL: 24 * 60 * 60, urgency: 'high' }
       )
     )
   );
 
-  results.forEach((result, i) => {
+  settled.forEach((result, i) => {
+    const sub = subscriptions[i];
     if (result.status === 'fulfilled') {
       delivered += 1;
+      results.push({ id: sub.id, endpoint: sub.endpoint, ok: true, statusCode: result.value?.statusCode ?? 201 });
       return;
     }
     failed += 1;
-    const statusCode = result.reason?.statusCode;
-    if (statusCode === 410 || statusCode === 404) {
-      goneSubscriptionIds.add(subscriptions[i].id);
+    const statusCode = result.reason?.statusCode ?? null;
+    const reason = shortReason(result.reason);
+    results.push({ id: sub.id, endpoint: sub.endpoint, ok: false, statusCode, reason });
+    if (GONE_STATUS.has(statusCode)) {
+      goneSubscriptionIds.add(sub.id);
     } else {
       console.error(
-        `[push] send failed (status ${statusCode ?? 'unknown'}) for endpoint ${subscriptions[i].endpoint}`,
-        result.reason?.body || result.reason?.message || result.reason
+        `[push] send failed (status ${statusCode ?? 'unknown'}) for subscription ${sub.id} ${sub.endpoint}`,
+        reason
       );
     }
   });
 
-  return { goneSubscriptionIds, delivered, failed };
+  if (delivered > 0) {
+    for (const r of results) {
+      if (!r.ok && KEY_MISMATCH_STATUS.has(r.statusCode)) goneSubscriptionIds.add(r.id);
+    }
+  }
+
+  return { goneSubscriptionIds, delivered, failed, results };
+}
+
+// "9742a04e 403 the key in the authorization header…" — one per failed device,
+// written into the sync_logs summary so a failing device can be found from the
+// database without Vercel's short-lived function logs.
+function describeFailures(results) {
+  const failures = results.filter((r) => !r.ok);
+  if (failures.length === 0) return '';
+  const seen = new Set();
+  const parts = [];
+  for (const f of failures) {
+    const key = `${f.id}|${f.statusCode}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    parts.push(`${String(f.id).slice(0, 8)} ${f.statusCode ?? '?'} ${f.reason ?? ''}`.trim());
+  }
+  return ` [failed: ${parts.join('; ')}]`.slice(0, 400);
 }
 
 async function deleteSubscriptions(ids) {
@@ -305,10 +352,12 @@ export async function notifyStore(store, options = {}) {
     let failed = 0;
     let sent = 0;
     const goneSubscriptionIds = new Set();
+    const sendResults = [];
     const accumulate = (r) => {
       delivered += r.delivered;
       failed += r.failed;
       r.goneSubscriptionIds.forEach((id) => goneSubscriptionIds.add(id));
+      sendResults.push(...r.results);
     };
 
     // NEW ORDERS — claim first (exactly-once across concurrent paths), then send.
@@ -363,7 +412,8 @@ export async function notifyStore(store, options = {}) {
       `${sent} notified to ${subs.length} device(s), ${silentIds.length} stamped silently` +
       (ordersHidden ? ' (store orders hidden)' : '') +
       `: ${delivered} delivered, ${failed} failed` +
-      (goneSubscriptionIds.size ? `, ${goneSubscriptionIds.size} expired removed` : '');
+      (goneSubscriptionIds.size ? `, ${goneSubscriptionIds.size} dead removed` : '') +
+      describeFailures(sendResults);
     await logSyncComplete(logId, failed > 0 ? 'warning' : 'success', summary);
     console.log(`[push] [${store.id}] ${summary}`);
 
@@ -396,5 +446,49 @@ export async function sendStorePush(store, makePayload) {
   } catch (err) {
     console.error('[push] sendStorePush failed for store', store.id, err);
     return { sent: 0, error: err.message };
+  }
+}
+
+/**
+ * Settings' "Send test notification" button. Sends one test push to every
+ * device of the user and reports each device's result, marking the one whose
+ * endpoint the caller sent as this device. Dead subscriptions are cleaned up
+ * exactly as for a real order. Never throws.
+ */
+export async function sendTestPush(userId, thisEndpoint) {
+  if (!ensureVapidConfigured()) return { ok: false, error: 'vapid-not-configured', devices: [] };
+  try {
+    const { data: subscriptions, error } = await supabaseAdmin
+      .from('push_subscriptions')
+      .select('id, endpoint, p256dh, auth, locale, user_agent, created_at')
+      .eq('user_id', userId);
+    if (error) throw new Error(`load subscriptions: ${error.message}`);
+    const subs = subscriptions ?? [];
+    if (subs.length === 0) return { ok: true, devices: [] };
+
+    const { goneSubscriptionIds, results } = await sendToSubscriptions(subs, (locale) => ({
+      title: locale === 'zh-CN' ? 'MyStore Hub 测试通知' : 'MyStore Hub test notification',
+      body: locale === 'zh-CN' ? '如果看到这条，新订单通知就能正常收到。' : 'If you can see this, new-order alerts will reach this device.',
+      url: '/settings',
+      tag: `test-${Date.now()}`,
+    }));
+    await deleteSubscriptions(goneSubscriptionIds);
+
+    const byId = new Map(subs.map((s) => [s.id, s]));
+    const devices = results.map((r) => ({
+      id: r.id,
+      thisDevice: !!thisEndpoint && r.endpoint === thisEndpoint,
+      ok: r.ok,
+      statusCode: r.statusCode,
+      reason: r.reason ?? null,
+      removed: goneSubscriptionIds.has(r.id),
+      userAgent: byId.get(r.id)?.user_agent ?? null,
+      createdAt: byId.get(r.id)?.created_at ?? null,
+    }));
+    console.log('[push] test push', JSON.stringify(devices.map((d) => ({ id: d.id, ok: d.ok, statusCode: d.statusCode, reason: d.reason, removed: d.removed }))));
+    return { ok: true, devices };
+  } catch (err) {
+    console.error('[push] sendTestPush failed for user', userId, err);
+    return { ok: false, error: err.message, devices: [] };
   }
 }

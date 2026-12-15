@@ -18,6 +18,7 @@ import {
   decideTikTokBuyerCancel,
 } from './_lib/tiktokFulfil.js';
 import { handleTikTokWebhook } from './_lib/tiktokWebhook.js';
+import { sendTestPush } from './_lib/pushNotify.js';
 import { handleGetToken, handleBuyerOrders } from './_lib/buyerdesk.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 import {
@@ -68,9 +69,12 @@ function handler(req, res) {
   // BigSeller extension (stores.ingest_source = 'bigseller'): own secret, not a user session.
   if (action === 'bigseller-ingest') return handleBigSellerIngest(req, res);
   if (action === 'bigseller-awb') return handleBigSellerAwb(req, res);
+  // Not TikTok-specific: Settings' "Send test notification" button. Lives here
+  // only because of the Hobby plan's 12-function cap (see api/website.js).
+  if (action === 'test-push') return handleTestPush(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb or webhook',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push or webhook',
   });
 }
 
@@ -816,4 +820,32 @@ ${rows.map(([label, ok]) => `<tr><td>${esc(label)}</td><td class="${ok ? 'ok' : 
 ${failedRaw.map(([name, step]) => `<h2>Raw response — ${esc(name)}</h2><pre>${esc(JSON.stringify(step.raw, null, 2))}</pre>`).join('\n')}
 </body>
 </html>`;
+}
+
+// POST /api/tiktok?action=test-push  { endpoint? }
+// Sends a test notification to every device of the signed-in user and returns
+// each device's result; `endpoint` marks which one is the caller's device.
+async function handleTestPush(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) return res.status(401).json({ success: false, error: 'Unauthorized' });
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error('[test-push] auth verification failed', authError);
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  const endpoint = typeof req.body?.endpoint === 'string' ? req.body.endpoint : null;
+  const result = await sendTestPush(user.id, endpoint);
+  if (!result.ok) return res.status(500).json({ success: false, error: result.error, devices: [] });
+  return res.status(200).json({ success: true, devices: result.devices });
 }
