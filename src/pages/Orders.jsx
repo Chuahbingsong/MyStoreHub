@@ -517,14 +517,16 @@ function buyerHeadline(t, order) {
   return `${name} · ${order.region}`
 }
 
-// Buyerdesk "Chat" link for Shopee / TikTok orders. Null (button hidden) when
-// VITE_BUYERDESK_URL isn't set or the order has no shop to point at. Opened
+// Buyerdesk "Chat" link for Shopee orders. Null (button hidden) when
+// VITE_BUYERDESK_URL isn't set or the order has no shop to point at. Lazada and
+// TikTok get no button: their API apps have no chat access (no IM permission /
+// customer-service scope), so Buyerdesk can't open those chats. Opened
 // with window.open(_blank): the project has no Capacitor Browser plugin, so
 // there is no existing external-open approach to reuse.
 function buyerdeskChatUrl(order) {
   const base = (import.meta.env.VITE_BUYERDESK_URL ?? '').trim().replace(/\/+$/, '')
   if (!base) return null
-  if (order.rawPlatform !== 'shopee' && order.rawPlatform !== 'tiktok') return null
+  if (order.rawPlatform !== 'shopee') return null
   if (!order.shopPlatformId) return null
   const q = new URLSearchParams({
     platform: order.rawPlatform,
