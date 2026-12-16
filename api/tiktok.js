@@ -19,6 +19,7 @@ import {
 } from './_lib/tiktokFulfil.js';
 import { handleTikTokWebhook } from './_lib/tiktokWebhook.js';
 import { sendTestPush } from './_lib/pushNotify.js';
+import { sendTestMorningSummary } from './_lib/storeAlerts.js';
 import { handleGetToken, handleBuyerOrders } from './_lib/buyerdesk.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 import {
@@ -72,9 +73,11 @@ function handler(req, res) {
   // Not TikTok-specific: Settings' "Send test notification" button. Lives here
   // only because of the Hobby plan's 12-function cap (see api/website.js).
   if (action === 'test-push') return handleTestPush(req, res);
+  // Settings' "Send test summary" (morning summary, sent now). Same reason.
+  if (action === 'test-summary') return handleTestSummary(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push or webhook',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push, test-summary or webhook',
   });
 }
 
@@ -848,4 +851,41 @@ async function handleTestPush(req, res) {
   const result = await sendTestPush(user.id, endpoint);
   if (!result.ok) return res.status(500).json({ success: false, error: result.error, devices: [] });
   return res.status(200).json({ success: true, devices: result.devices });
+}
+
+// POST /api/tiktok?action=test-summary
+// Builds the signed-in user's morning summary now and pushes it to their
+// devices. Doesn't count as the day's summary.
+async function handleTestSummary(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) return res.status(401).json({ success: false, error: 'Unauthorized' });
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error('[test-summary] auth verification failed', authError);
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  const result = await sendTestMorningSummary(user.id);
+  if (!result.ok) return res.status(500).json({ success: false, error: result.error ?? 'send failed' });
+  return res.status(200).json({
+    success: true,
+    delivered: result.delivered,
+    devices: result.devices,
+    summary: {
+      orders: result.summary.orders,
+      revenue: result.summary.revenue,
+      toShip: result.summary.toShip,
+      unreplied: result.summary.unreplied,
+    },
+  });
 }

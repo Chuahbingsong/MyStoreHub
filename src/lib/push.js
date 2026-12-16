@@ -273,3 +273,27 @@ export async function sendTestNotification() {
     thisDevice: devices.find((d) => d.thisDevice) ?? null,
   }
 }
+
+// Sends this morning's summary right now (does not count as the day's
+// summary). Returns { ok, delivered, summary }.
+export async function sendTestSummary() {
+  const {
+    data: { session },
+  } = await supabase.auth.getSession()
+  if (!session) return { ok: false, delivered: 0, summary: null }
+
+  const res = await fetch(apiUrl('/api/tiktok?action=test-summary'), {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${session.access_token}`,
+      'Content-Type': 'application/json',
+    },
+    body: '{}',
+  })
+  const data = await res.json().catch(() => ({}))
+  return {
+    ok: res.ok && data.success === true,
+    delivered: data.delivered ?? 0,
+    summary: data.summary ?? null,
+  }
+}

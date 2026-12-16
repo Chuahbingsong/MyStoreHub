@@ -10,6 +10,8 @@ import { syncTikTokShopOrders, getTikTokStoresToSync } from '../_lib/tiktokSync.
 import { getValidLazadaToken } from '../_lib/lazada.js';
 import { syncLazadaShopOrders, getLazadaStoresToSync } from '../_lib/lazadaSync.js';
 import { withCors } from '../_lib/cors.js';
+import { lowStockAlerts, returnAlerts, tiktokReturnAlerts, shopeeReviewAlerts, morningSummaries } from '../_lib/storeAlerts.js';
+import { isStockSyncDue, syncStoreStock } from '../_lib/stockSync.js';
 
 // Offset between Lazada shops' sync starts — see syncLazadaOrderStage.
 const LAZADA_SHOP_STAGGER_MS = 1200;
@@ -40,6 +42,10 @@ const MAX_ORDERS_PER_STORE = 50;
 // less than this left, a store could be silently skipped every tick with no
 // trace anywhere. This guard is what leaves that trace instead.
 const AUTO_PACK_MIN_TIME_MS = 5_000;
+
+// Lazada/TikTok stock reads (for low-stock alerts) run alongside the Shopee
+// stores and get at most this much of the shared budget.
+const STOCK_STAGE_MAX_MS = 25_000;
 
 function isAuthorized(req) {
   const secret = process.env.CRON_SECRET;
@@ -199,6 +205,7 @@ async function handler(req, res) {
         storesToSync.map(async (store) => {
           const result = await syncTikTokShopOrders(store, { deadline });
           await pushNewOrders(store);
+          if (Date.now() < deadline) await tiktokReturnAlerts(store, { deadline });
           return result;
         })
       );
@@ -242,6 +249,7 @@ async function handler(req, res) {
           new Promise((resolve) => setTimeout(resolve, i * LAZADA_SHOP_STAGGER_MS)).then(() =>
             syncLazadaShopOrders(store, { deadline }).then(async (result) => {
               await pushNewOrders(store);
+              if (Date.now() < deadline) await returnAlerts(store);
               return result;
             })
           )
@@ -267,6 +275,41 @@ async function handler(req, res) {
 
   await Promise.all([syncTikTokOrderStage(), syncLazadaOrderStage()]);
 
+  // Stock for Lazada/TikTok shops (hourly, paged across ticks) + their
+  // low-stock alerts, and the once-a-day morning summary. Started here and
+  // awaited after the Shopee stores, so they share the tick instead of adding
+  // to it. Each swallows its own errors.
+  const stockDeadline = Math.min(deadline, Date.now() + STOCK_STAGE_MAX_MS);
+  async function stockStage() {
+    try {
+      const { data: shops, error } = await supabaseAdmin
+        .from('stores')
+        .select('*')
+        .in('platform', ['lazada', 'tiktok'])
+        .eq('is_active', true);
+      if (error) throw new Error(error.message);
+      const due = (shops ?? []).filter((s) => s.ingest_source !== 'bigseller' && isStockSyncDue(s));
+      await Promise.allSettled(
+        due.map(async (store, i) => {
+          // Lazada shops share one app's call limit: don't start them together.
+          if (i > 0) await new Promise((r) => setTimeout(r, i * LAZADA_SHOP_STAGGER_MS));
+          const result = await syncStoreStock(store, { deadline: stockDeadline });
+          if (result.error) preSyncErrors.push({ storeId: store.id, type: 'stock', error: result.error });
+          if (result.pages > 0) await lowStockAlerts(store);
+        })
+      );
+    } catch (err) {
+      console.error('[cron/sync-all] stock stage threw', err);
+      preSyncErrors.push({ storeId: null, type: 'stock', error: String(err?.message ?? err) });
+    }
+  }
+  const sideStages = Promise.all([
+    stockStage(),
+    morningSummaries().then((r) => {
+      if (r.error) preSyncErrors.push({ storeId: null, type: 'morning_summary', error: r.error });
+    }),
+  ]);
+
   // Service-role client: fetch every active Shopee store across ALL users.
   const { data: stores, error: storesError } = await supabaseAdmin
     .from('stores')
@@ -275,11 +318,13 @@ async function handler(req, res) {
     .eq('is_active', true);
 
   if (storesError) {
+    await sideStages;
     console.error('[cron/sync-all] failed to load stores', storesError);
     return res.status(500).json({ success: false, error: 'Failed to load stores from Supabase' });
   }
 
   if (!stores || stores.length === 0) {
+    await sideStages;
     console.log('[cron/sync-all] no active Shopee stores to sync');
     return res.status(200).json({
       success: true,
@@ -327,14 +372,21 @@ async function handler(req, res) {
       errors.push({ storeId: store.id, type: 'orders', error: err.message });
     }
 
+    let productsRefreshed = false;
     try {
       const productResult = await syncStoreProducts(store, { deadline });
       products = productResult.products.length;
       if (!productResult.locked) touched = true;
+      productsRefreshed = products > 0;
     } catch (err) {
       console.error('[cron/sync-all] product sync failed for store', store.id, err);
       errors.push({ storeId: store.id, type: 'products', error: err.message });
     }
+
+    // Low stock (fresh product rows only) and returns/refunds. Cheap DB reads;
+    // each never throws.
+    if (productsRefreshed && Date.now() < deadline) await lowStockAlerts(store);
+    if (Date.now() < deadline) await returnAlerts(store);
 
     // Push notifications: runs after the orders sync above (so it reads the
     // freshly-upserted local order data, no extra Shopee calls) and BEFORE
@@ -451,6 +503,9 @@ async function handler(req, res) {
       }
     }
 
+    // Bad reviews: one Shopee call every 30 min per store, last in line.
+    if (Date.now() < deadline) await shopeeReviewAlerts(store, { deadline });
+
     return {
       storeId: store.id,
       touched,
@@ -466,6 +521,7 @@ async function handler(req, res) {
   }
 
   const settled = await Promise.allSettled(stores.map(syncOneStore));
+  await sideStages;
 
   let storesSynced = 0;
   let totalOrders = 0;

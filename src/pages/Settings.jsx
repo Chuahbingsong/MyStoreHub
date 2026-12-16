@@ -38,6 +38,7 @@ import {
 } from '@/lib/push'
 import { platformDisplayName } from '@/lib/orderDisplay'
 import { useTranslation } from '@/lib/i18n/I18nContext'
+import AlertSettings from '@/components/AlertSettings'
 import { useDateTime } from '@/lib/i18n/datetime'
 import { apiUrl, describeRequestError } from '@/lib/apiBase'
 import { formatDateTime } from '@/lib/i18n/datetime'
@@ -1051,6 +1052,7 @@ export default function Settings() {
             </p>
           )}
         </div>
+        {user?.id ? <AlertSettings userId={user.id} /> : null}
       </section>
 
       <section className="px-4 py-3">

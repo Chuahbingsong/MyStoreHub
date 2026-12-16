@@ -2,6 +2,7 @@ import webpush from 'web-push';
 import { supabaseAdmin } from './supabaseAdmin.js';
 import { logSyncStart, logSyncComplete } from './shopeeSync.js';
 import { isNewOrderStatus, NEW_ORDER_CANDIDATE_RAW_STATUSES } from '../../src/lib/orderStatus.js';
+import { getAlertSettings } from './alertSettings.js';
 
 // Server-side Web Push sender. notifyStore() below is the ONE new-order
 // notifier for every platform (Shopee, Lazada, TikTok, TK 2/BigSeller, website):
@@ -323,12 +324,16 @@ export async function notifyStore(store, options = {}) {
       .maybeSingle();
     if (visErr) throw new Error(`load store visibility: ${visErr.message}`);
     const ordersHidden = visibility?.orders_hidden === true;
+    // Settings > Notifications > "New orders and cancel requests". Off = the
+    // orders are still claimed (stamped silently), so turning it back on never
+    // announces a backlog.
+    const muted = !(await getAlertSettings(store.user_id)).new_orders;
 
     const now = Date.now();
     const fresh = [];
     const silentIds = [];
     for (const o of qualifying) {
-      if (ordersHidden || now - orderReferenceMs(o) > NEW_ORDER_WINDOW_MS) silentIds.push(o.id);
+      if (ordersHidden || muted || now - orderReferenceMs(o) > NEW_ORDER_WINDOW_MS) silentIds.push(o.id);
       else fresh.push(o);
     }
 
@@ -395,7 +400,7 @@ export async function notifyStore(store, options = {}) {
     if (cancelIds.length > 0 && Date.now() < deadline) {
       const won = await claimOrders(cancelIds, 'notified_cancel_at');
       if (won.size > 0) {
-        if (!ordersHidden && subs.length > 0) {
+        if (!ordersHidden && !muted && subs.length > 0) {
           accumulate(
             await sendToSubscriptions(subs, (locale) =>
               cancelPayload(storeName, won.size, locale, `cancel-${store.id}-${Date.now()}`)
@@ -411,6 +416,7 @@ export async function notifyStore(store, options = {}) {
     const summary =
       `${sent} notified to ${subs.length} device(s), ${silentIds.length} stamped silently` +
       (ordersHidden ? ' (store orders hidden)' : '') +
+      (muted ? ' (new-order alerts off in Settings)' : '') +
       `: ${delivered} delivered, ${failed} failed` +
       (goneSubscriptionIds.size ? `, ${goneSubscriptionIds.size} dead removed` : '') +
       describeFailures(sendResults);
@@ -427,26 +433,33 @@ export async function notifyStore(store, options = {}) {
 }
 
 /**
- * One notification to every device of the store owner, outside the new-order
- * flow (auto-renew uses it). makePayload(locale) returns { title, body, url,
- * tag }. Never throws; dead subscriptions are cleaned up like notifyStore does.
+ * One notification to every device of a user, outside the new-order flow
+ * (auto-renew, low stock, returns, reviews, morning summary use it).
+ * makePayload(locale) returns { title, body, url, tag }. Never throws; dead
+ * subscriptions are cleaned up like notifyStore does. `devices` is how many
+ * subscriptions were tried, `failures` a short text for sync_logs.
  */
-export async function sendStorePush(store, makePayload) {
-  if (!ensureVapidConfigured()) return { sent: 0, skipped: 'vapid-not-configured' };
+export async function sendUserPush(userId, makePayload) {
+  if (!ensureVapidConfigured()) return { sent: 0, failed: 0, devices: 0, skipped: 'vapid-not-configured' };
   try {
     const { data: subscriptions, error } = await supabaseAdmin
       .from('push_subscriptions')
       .select('id, endpoint, p256dh, auth, locale')
-      .eq('user_id', store.user_id);
+      .eq('user_id', userId);
     if (error) throw new Error(`load subscriptions: ${error.message}`);
-    if (!subscriptions?.length) return { sent: 0 };
-    const { goneSubscriptionIds, delivered } = await sendToSubscriptions(subscriptions, makePayload);
+    if (!subscriptions?.length) return { sent: 0, failed: 0, devices: 0 };
+    const { goneSubscriptionIds, delivered, failed, results } = await sendToSubscriptions(subscriptions, makePayload);
     await deleteSubscriptions(goneSubscriptionIds);
-    return { sent: delivered };
+    return { sent: delivered, failed, devices: subscriptions.length, failures: describeFailures(results) };
   } catch (err) {
-    console.error('[push] sendStorePush failed for store', store.id, err);
-    return { sent: 0, error: err.message };
+    console.error('[push] sendUserPush failed for user', userId, err);
+    return { sent: 0, failed: 0, devices: 0, error: err.message };
   }
+}
+
+/** sendUserPush for a store's owner (kept for existing callers). */
+export async function sendStorePush(store, makePayload) {
+  return sendUserPush(store.user_id, makePayload);
 }
 
 /**
