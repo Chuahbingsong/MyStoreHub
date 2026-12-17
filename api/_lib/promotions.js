@@ -11,10 +11,11 @@ import {
   loadShopCredentials as loadTikTokShop,
 } from './tiktok.js';
 
-// Read-only view of each shop's discounts and vouchers, fetched LIVE from the
-// platforms on every page load (same approach as the Shipping page). Nothing
-// is stored in Supabase, so there is no migration, and nothing here writes to
-// any platform: every call below is a list/get.
+// View of each shop's discounts and vouchers, fetched LIVE from the platforms
+// on every page load (same approach as the Shipping page). Nothing is stored
+// in Supabase, so there is no migration. Everything in THIS file is a
+// list/get; the Shopee edit / duplicate / delete calls and the "orders that
+// used it" lookup live in promotionActions.js.
 //
 // Every list is normalised to one shape so the page can render all three
 // platforms the same way:
@@ -33,12 +34,12 @@ export const PROMOTION_STATUSES = ['ongoing', 'upcoming', 'expired'];
 const MAX_ITEMS_PER_KIND = 100;
 const TIME_BUDGET_MS = 40_000;
 
-function nowUnix() {
+export function nowUnix() {
   return Math.floor(Date.now() / 1000);
 }
 
 // Accepts unix seconds, unix ms, numeric strings or ISO strings.
-function toIso(value) {
+export function toIso(value) {
   if (value == null || value === '') return null;
   if (typeof value === 'number' || /^\d+$/.test(String(value))) {
     const n = Number(value);
@@ -50,7 +51,7 @@ function toIso(value) {
   return Number.isNaN(d.getTime()) ? null : d.toISOString();
 }
 
-function deriveStatus(startIso, endIso, rawStatus, nowMs = Date.now()) {
+export function deriveStatus(startIso, endIso, rawStatus, nowMs = Date.now()) {
   const raw = String(rawStatus ?? '').toUpperCase();
   // Stopped early by the seller: treat as ended whatever the dates say.
   if (['SUSPEND', 'SUSPENDED', 'DEACTIVATED', 'INVALID', 'FINISH', 'FINISHED', 'EXPIRED', 'STOPPED'].includes(raw)) {
@@ -68,23 +69,23 @@ function deriveStatus(startIso, endIso, rawStatus, nowMs = Date.now()) {
   return 'other';
 }
 
-function money(value) {
+export function money(value) {
   if (value == null || value === '') return null;
   const n = Number(value);
   if (!Number.isFinite(n)) return null;
   return Number.isInteger(n) ? String(n) : n.toFixed(2);
 }
 
-function num(value) {
+export function num(value) {
   const n = Number(value);
   return Number.isFinite(n) ? n : null;
 }
 
-function shortError(err) {
+export function shortError(err) {
   return String(err?.message || err || 'Unknown error').slice(0, 300);
 }
 
-async function mapLimit(items, limit, fn) {
+export async function mapLimit(items, limit, fn) {
   const out = new Array(items.length);
   let i = 0;
   const workers = Array.from({ length: Math.min(limit, items.length) }, async () => {
@@ -99,7 +100,7 @@ async function mapLimit(items, limit, fn) {
 
 /* --------------------------------- Shopee --------------------------------- */
 
-async function shopeeGet(store, path, extra = {}) {
+export async function shopeeGet(store, path, extra = {}) {
   const timestamp = nowUnix();
   const sign = shopeeSign(path, timestamp, store.access_token, store.shop_id);
   const params = new URLSearchParams({
@@ -156,7 +157,7 @@ async function shopeeDiscounts(store, status, deadline) {
   return out.slice(0, MAX_ITEMS_PER_KIND);
 }
 
-function shopeeVoucherDetail(v) {
+export function shopeeVoucherDetail(v) {
   const parts = [];
   const rewardType = num(v.reward_type);
   if (rewardType === 2 || (v.percentage && !v.discount_amount)) {
@@ -247,6 +248,15 @@ export async function shopeeDiscountItems(store, discountId) {
       const promoPrices = models.map((m) => num(m.model_promotion_price)).filter((p) => p != null);
       const origPrices = models.map((m) => num(m.model_original_price)).filter((p) => p != null);
       items.push({
+        // Raw per-variant prices, so the edit form can show and change each one.
+        models: models.map((m) => ({
+          modelId: String(m.model_id),
+          name: m.model_name || `#${m.model_id}`,
+          originalPrice: num(m.model_original_price),
+          promoPrice: num(m.model_promotion_price),
+        })),
+        itemPromoPrice: num(it.item_promotion_price),
+        itemOriginalPrice: num(it.item_original_price),
         itemId: String(it.item_id),
         name: it.item_name || `#${it.item_id}`,
         originalPrice: money(it.item_original_price ?? (origPrices.length ? Math.min(...origPrices) : null)),
@@ -274,18 +284,24 @@ export async function shopeeDiscountItems(store, discountId) {
   return items;
 }
 
-async function loadShopee(store, status, deadline) {
+// Resolves to an empty list when the page didn't ask for that kind, so a
+// Discounts page never waits on (or reports errors from) the voucher APIs.
+function wanted(kind, which, run) {
+  return kind === 'all' || kind === which ? run() : Promise.resolve([]);
+}
+
+async function loadShopee(store, status, deadline, kind) {
   const fresh = await ensureFreshToken(store);
   const [discounts, vouchers] = await Promise.allSettled([
-    shopeeDiscounts(fresh, status, deadline),
-    shopeeVouchers(fresh, status, deadline),
+    wanted(kind, 'discount', () => shopeeDiscounts(fresh, status, deadline)),
+    wanted(kind, 'voucher', () => shopeeVouchers(fresh, status, deadline)),
   ]);
   return settle(discounts, vouchers);
 }
 
 /* --------------------------------- Lazada --------------------------------- */
 
-async function lazadaGet(host, path, accessToken, params) {
+export async function lazadaGet(host, path, accessToken, params) {
   const signedParams = {
     app_key: LAZADA_APP_KEY,
     access_token: accessToken,
@@ -345,7 +361,7 @@ function lazadaVoucherDetail(v) {
   return parts;
 }
 
-async function loadLazada(store, status, deadline) {
+async function loadLazada(store, status, deadline, kind) {
   const { sellerId, country } = await loadLazadaShop(store);
   const host = COUNTRY_GATEWAYS[country];
   if (!host) throw new Error(`No Lazada API gateway known for country "${country}"`);
@@ -353,7 +369,15 @@ async function loadLazada(store, status, deadline) {
 
   // voucher_type narrows the list to regular seller vouchers. If this shop's
   // API version rejects the param, ask again without it before giving up.
-  const vouchersP = lazadaPaged(host, '/promotion/vouchers/get', token, { voucher_type: 'COLLECTIBLE_VOUCHER' }, deadline)
+  const vouchersP = wanted(kind, 'voucher', () => lazadaVouchers(host, token, deadline));
+  const combosP = wanted(kind, 'discount', () => lazadaCombos(host, token, deadline));
+
+  const [combos, vouchers] = await Promise.allSettled([combosP, vouchersP]);
+  return settle(combos, vouchers);
+}
+
+function lazadaVouchers(host, token, deadline) {
+  return lazadaPaged(host, '/promotion/vouchers/get', token, { voucher_type: 'COLLECTIBLE_VOUCHER' }, deadline)
     .catch((err) =>
       lazadaPaged(host, '/promotion/vouchers/get', token, {}, deadline).catch(() => {
         throw err;
@@ -379,10 +403,12 @@ async function loadLazada(store, status, deadline) {
         };
       })
   );
+}
 
-  // Flexi Combo is Lazada's seller-run "buy more, save more" discount — the
-  // closest thing it has to a discount campaign list.
-  const combosP = lazadaPaged(host, '/promotion/flexicombo/list', token, {}, deadline).then((list) =>
+// Flexi Combo is Lazada's seller-run "buy more, save more" discount — the
+// closest thing it has to a discount campaign list.
+function lazadaCombos(host, token, deadline) {
+  return lazadaPaged(host, '/promotion/flexicombo/list', token, {}, deadline).then((list) =>
     list.map((c) => {
       const start = toIso(c.start_time ?? c.period_start_time);
       const end = toIso(c.end_time ?? c.period_end_time);
@@ -401,18 +427,16 @@ async function loadLazada(store, status, deadline) {
       };
     })
   );
-
-  const [combos, vouchers] = await Promise.allSettled([combosP, vouchersP]);
-  return settle(combos, vouchers);
 }
 
 /* --------------------------------- TikTok --------------------------------- */
 
-async function tiktokPost(path, shopCipher, accessToken, bodyObj) {
+async function tiktokPost(path, shopCipher, accessToken, bodyObj, extraQuery = {}) {
   const queryParams = {
     app_key: TIKTOK_APP_KEY,
     shop_cipher: shopCipher,
     timestamp: String(nowUnix()),
+    ...Object.fromEntries(Object.entries(extraQuery).map(([k, v]) => [k, String(v)])),
   };
   const body = JSON.stringify(bodyObj);
   const sign = tiktokSign(path, queryParams, body);
@@ -430,73 +454,160 @@ async function tiktokPost(path, shopCipher, accessToken, bodyObj) {
   return data;
 }
 
-async function tiktokPaged(path, listKey, shopCipher, token, deadline) {
+// TikTok's coupon search takes paging as QUERY params (page_size,
+// page_token). Sending them only in the body made the coupon
+// search hand back its first page again and again (the live check showed the
+// same 4 coupons 25 times). Paging now goes on the query, and as a backstop
+// the loop stops as soon as a page brings no id it hasn't seen.
+export async function tiktokPaged(path, listKey, shopCipher, token, deadline, idOf = (x) => x.id) {
   const out = [];
+  const seen = new Set();
   let pageToken = '';
   do {
-    const body = { page_size: 50 };
-    if (pageToken) body.page_token = pageToken;
-    const data = await tiktokPost(path, shopCipher, token, body);
-    out.push(...(data.data?.[listKey] ?? []));
-    pageToken = data.data?.next_page_token ?? '';
+    const query = { page_size: 50 };
+    if (pageToken) query.page_token = pageToken;
+    // Sent in both places: activities/search reads the body, coupons/search
+    // the query, and each ignores the copy it doesn't use.
+    const data = await tiktokPost(path, shopCipher, token, { ...query }, query);
+    const list = data.data?.[listKey] ?? [];
+    let added = 0;
+    for (const x of list) {
+      const id = String(idOf(x) ?? JSON.stringify(x));
+      if (seen.has(id)) continue;
+      seen.add(id);
+      out.push(x);
+      added += 1;
+    }
+    const next = data.data?.next_page_token ?? '';
+    if (!added || next === pageToken) break;
+    pageToken = next;
   } while (pageToken && out.length < 300 && Date.now() < deadline);
   return out;
 }
 
-function tiktokCouponDetail(c) {
-  const parts = [];
-  const d = c.discount ?? c.discount_info ?? {};
-  const pct = d.percentage ?? d.percentage_off ?? c.percentage;
-  const off = d.fixed_amount?.amount ?? d.amount_off?.amount ?? d.amount ?? c.discount_amount;
-  if (pct != null) parts.push({ key: 'percentOff', value: money(pct) });
-  else if (off != null) parts.push({ key: 'amountOff', value: money(off) });
-  const min = c.threshold?.amount ?? c.min_spend?.amount ?? d.threshold?.amount;
-  if (num(min) > 0) parts.push({ key: 'minSpend', value: money(min) });
-  return parts;
+// TikTok's coupon object nests its fields (claim period, use period, discount,
+// threshold) and the names differ between API versions, so read them by
+// looking for the first key that fits rather than one fixed path.
+function findDeep(obj, test, depth = 0) {
+  if (!obj || typeof obj !== 'object' || depth > 4) return undefined;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v != null && typeof v !== 'object' && test(k.toLowerCase(), v)) return v;
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object') {
+      const hit = findDeep(v, test, depth + 1);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
 }
 
-async function loadTikTok(store, status, deadline) {
+function findUnder(obj, parentTest, keyTest) {
+  if (!obj || typeof obj !== 'object') return undefined;
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === 'object' && parentTest(k.toLowerCase())) {
+      const hit = findDeep(v, keyTest);
+      if (hit !== undefined) return hit;
+    }
+  }
+  for (const v of Object.values(obj)) {
+    if (v && typeof v === 'object') {
+      const hit = findUnder(v, parentTest, keyTest);
+      if (hit !== undefined) return hit;
+    }
+  }
+  return undefined;
+}
+
+const isTime = (v) => /^\d{9,13}$/.test(String(v));
+
+export function tiktokCouponFields(c) {
+  // Prefer the period buyers can USE the coupon in; fall back to the claim
+  // period, then to any start/end time on the object.
+  const periodTime = (key) =>
+    findUnder(c, (p) => /redeem|redemption|valid|use|usage/.test(p), (k, v) => k.includes(key) && isTime(v)) ??
+    findUnder(c, (p) => /claim/.test(p), (k, v) => k.includes(key) && isTime(v)) ??
+    findDeep(c, (k, v) => (k.includes(key) || (key === 'start' && k.includes('begin'))) && isTime(v));
+  const start = toIso(periodTime('start'));
+  const end = toIso(periodTime('end'));
+
+  const pct = findUnder(c, (p) => /discount|reward|benefit|deduction/.test(p), (k, v) => k.includes('percent') && num(v) != null);
+  const off =
+    findUnder(c, (p) => /discount|reward|benefit|deduction|fixed/.test(p), (k, v) => k === 'amount' && num(v) != null) ??
+    findDeep(c, (k, v) => /discount_amount|amount_off|deduction_amount/.test(k) && num(v) != null);
+  const cap = findUnder(c, (p) => /max|cap|ceiling/.test(p), (k, v) => k === 'amount' && num(v) != null) ??
+    findDeep(c, (k, v) => /max_discount|maximum_discount|cap/.test(k) && num(v) != null && !isTime(v));
+  const min =
+    findUnder(c, (p) => /threshold|minimum|min_spend|min_order|condition/.test(p), (k, v) => k === 'amount' && num(v) != null) ??
+    findDeep(c, (k, v) => /threshold|min_spend|minimum_order|min_order/.test(k) && num(v) != null && !isTime(v));
+
+  const detail = [];
+  if (pct != null) {
+    // TikTok sends percentages either as 10 or as 0.1.
+    const p = num(pct) <= 1 ? num(pct) * 100 : num(pct);
+    detail.push({ key: 'percentOff', value: money(p) });
+    if (num(cap) > 0) detail.push({ key: 'capped', value: money(cap) });
+  } else if (off != null) {
+    detail.push({ key: 'amountOff', value: money(off) });
+  }
+  if (num(min) > 0) detail.push({ key: 'minSpend', value: money(min) });
+
+  const used = findDeep(c, (k, v) => /redeemed|used_count|usage_count|redemption_count/.test(k) && num(v) != null && !isTime(v));
+  const total = findDeep(c, (k, v) => /^(total_)?quantity$|total_count|budget_count|issue_count|stock/.test(k) && num(v) != null && !isTime(v));
+  const code = findDeep(c, (k, v) => /promo_code|^code$|coupon_code/.test(k) && typeof v === 'string');
+  return { start, end, detail, used: num(used), total: num(total), code: code || null };
+}
+
+async function loadTikTok(store, status, deadline, kind) {
   const shop = await loadTikTokShop(store);
   const token = await getValidTikTokToken(shop.shop_id);
 
-  const activitiesP = tiktokPaged('/promotion/202309/activities/search', 'activities', shop.shop_cipher, token, deadline).then(
-    (list) =>
-      list.map((a) => {
-        const start = toIso(a.begin_time ?? a.start_time);
-        const end = toIso(a.end_time);
-        return {
-          id: String(a.id ?? a.activity_id),
-          kind: 'discount',
-          name: a.title || a.activity_title || `#${a.id}`,
-          code: null,
-          status: deriveStatus(start, end, a.status),
-          start,
-          end,
-          typeLabel: `tiktok_${String(a.activity_type ?? 'promotion').toLowerCase()}`,
-          detail: null,
-          used: null,
-          total: null,
-        };
-      })
+  const activitiesP = wanted(kind, 'discount', () =>
+    tiktokPaged('/promotion/202309/activities/search', 'activities', shop.shop_cipher, token, deadline, (a) => a.id ?? a.activity_id).then(
+      (list) =>
+        list.map((a) => {
+          const start = toIso(a.begin_time ?? a.start_time);
+          const end = toIso(a.end_time);
+          return {
+            id: String(a.id ?? a.activity_id),
+            kind: 'discount',
+            name: a.title || a.activity_title || `#${a.id}`,
+            code: null,
+            status: deriveStatus(start, end, a.status),
+            start,
+            end,
+            typeLabel: `tiktok_${String(a.activity_type ?? 'promotion').toLowerCase()}`,
+            detail: null,
+            used: null,
+            total: null,
+          };
+        })
+    )
   );
 
-  const couponsP = tiktokPaged('/promotion/202406/coupons/search', 'coupons', shop.shop_cipher, token, deadline).then((list) =>
-    list.map((c) => {
-      const start = toIso(c.start_time ?? c.claim_start_time ?? c.begin_time);
-      const end = toIso(c.end_time ?? c.claim_end_time);
-      return {
-        id: String(c.id ?? c.coupon_id),
-        kind: 'voucher',
-        name: c.title || c.name || `#${c.id}`,
-        code: c.promo_code || c.code || null,
-        status: deriveStatus(start, end, c.status),
-        start,
-        end,
-        typeLabel: 'tiktok_coupon',
-        detail: tiktokCouponDetail(c),
-        used: num(c.redeemed_count ?? c.used_count),
-        total: num(c.quantity ?? c.total_quantity),
-      };
+  const couponsP = wanted(kind, 'voucher', () =>
+    tiktokPaged('/promotion/202406/coupons/search', 'coupons', shop.shop_cipher, token, deadline, (c) => c.id ?? c.coupon_id).then((list) => {
+      if (list[0]) {
+        // One sample's field names (not values) in the logs, so a field this
+        // parser misses can be matched to TikTok's real shape later.
+        console.log('[promotions] tiktok coupon keys', JSON.stringify(Object.keys(list[0])));
+      }
+      return list.map((c) => {
+        const f = tiktokCouponFields(c);
+        return {
+          id: String(c.id ?? c.coupon_id),
+          kind: 'voucher',
+          name: c.title || c.name || `#${c.id}`,
+          code: f.code,
+          status: deriveStatus(f.start, f.end, c.status),
+          start: f.start,
+          end: f.end,
+          typeLabel: 'tiktok_coupon',
+          detail: f.detail,
+          used: f.used,
+          total: f.total,
+        };
+      });
     })
   );
 
@@ -528,7 +639,7 @@ function sortByDates(list, status) {
  * discounts and vouchers in `status`. Stores load in parallel; one store's
  * failure never hides another's.
  */
-export async function loadPromotions(userId, status) {
+export async function loadPromotions(userId, status, kind = 'all') {
   const { data: stores, error } = await supabaseAdmin
     .from('stores')
     .select('*')
@@ -547,7 +658,7 @@ export async function loadPromotions(userId, status) {
         return { ...base, discounts: [], vouchers: [], errors: {}, skipped: 'bigseller' };
       }
       try {
-        const r = await LOADERS[store.platform](store, status, deadline);
+        const r = await LOADERS[store.platform](store, status, deadline, kind);
         const keep = (x) => x.status === status;
         return {
           ...base,

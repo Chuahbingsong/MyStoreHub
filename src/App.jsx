@@ -80,13 +80,23 @@ function App() {
           }
         />
         <Route
-          path="/promotions"
+          path="/discounts"
           element={
             <AppShell>
-              <Promotions />
+              <Promotions key="discount" kind="discount" />
             </AppShell>
           }
         />
+        <Route
+          path="/vouchers"
+          element={
+            <AppShell>
+              <Promotions key="voucher" kind="voucher" />
+            </AppShell>
+          }
+        />
+        {/* The old combined page, split into the two above. */}
+        <Route path="/promotions" element={<Navigate to="/discounts" replace />} />
         <Route
           path="/flash-deals"
           element={

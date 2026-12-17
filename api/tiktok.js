@@ -23,6 +23,16 @@ import { handleGetToken, handleBuyerOrders } from './_lib/buyerdesk.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
 import { loadPromotions, shopeeDiscountItems, PROMOTION_STATUSES } from './_lib/promotions.js';
 import {
+  editShopeeDiscount,
+  duplicateShopeeDiscount,
+  removeShopeeDiscount,
+  shopeeVoucherForEdit,
+  editShopeeVoucher,
+  duplicateShopeeVoucher,
+  removeShopeeVoucher,
+  ordersUsingPromotion,
+} from './_lib/promotionActions.js';
+import {
   isBigSellerStore,
   handleBigSellerIngest,
   handleBigSellerAwb,
@@ -854,12 +864,24 @@ async function handleTestPush(req, res) {
   return res.status(200).json({ success: true, devices: result.devices });
 }
 
-// POST /api/tiktok?action=promotions  { status: 'ongoing'|'upcoming'|'expired' }
-//   -> { success, stores: [{ storeId, shopName, platform, discounts, vouchers, errors }] }
-// POST /api/tiktok?action=promotions  { store_id, discount_id }   (Shopee only)
-//   -> { success, items: [...] }  the products in one Shopee discount
-// Read-only: every platform call behind this is a list/get. See
-// api/_lib/promotions.js.
+// POST /api/tiktok?action=promotions
+//   { status, kind? }                 -> every store's discounts and/or vouchers
+//   { store_id, discount_id }         -> the products in one Shopee discount
+//   { op, store_id, ... }             -> one action on one store, see PROMOTION_OPS
+// Ownership: every op loads the store by id AND the signed-in user's id.
+// Writes (edit / duplicate / delete) are Shopee only; see
+// api/_lib/promotionActions.js.
+const PROMOTION_OPS = {
+  voucher_detail: { shopeeOnly: true, run: (store, b) => shopeeVoucherForEdit(store, String(b.voucher_id)) },
+  edit_discount: { shopeeOnly: true, run: (store, b) => editShopeeDiscount(store, b.form ?? {}) },
+  duplicate_discount: { shopeeOnly: true, run: (store, b) => duplicateShopeeDiscount(store, b.form ?? {}) },
+  delete_discount: { shopeeOnly: true, run: (store, b) => removeShopeeDiscount(store, b.form ?? {}) },
+  edit_voucher: { shopeeOnly: true, run: (store, b) => editShopeeVoucher(store, b.form ?? {}) },
+  duplicate_voucher: { shopeeOnly: true, run: (store, b) => duplicateShopeeVoucher(store, b.form ?? {}) },
+  delete_voucher: { shopeeOnly: true, run: (store, b) => removeShopeeVoucher(store, b.form ?? {}) },
+  orders: { shopeeOnly: false, run: (store, b) => ordersUsingPromotion(store, b.promo ?? {}) },
+};
+
 async function handlePromotions(req, res) {
   if (req.method !== 'POST') {
     res.setHeader('Allow', 'POST');
@@ -879,9 +901,36 @@ async function handlePromotions(req, res) {
     return res.status(401).json({ success: false, error: 'Unauthorized' });
   }
 
-  const { status: statusRaw, store_id: storeId, discount_id: discountId } = req.body ?? {};
+  const { status: statusRaw, kind: kindRaw, store_id: storeId, discount_id: discountId, op } = req.body ?? {};
 
   try {
+    if (op) {
+      const handler = PROMOTION_OPS[op];
+      if (!handler) return res.status(400).json({ success: false, error: `Unknown op "${op}"` });
+      const { data: store, error } = await supabaseAdmin
+        .from('stores')
+        .select('*')
+        .eq('id', storeId ?? '')
+        .eq('user_id', user.id)
+        .maybeSingle();
+      if (error) throw new Error(`Failed to load store: ${error.message}`);
+      if (!store) return res.status(404).json({ success: false, error: 'No matching store found' });
+      if (handler.shopeeOnly && store.platform !== 'shopee') {
+        return res.status(400).json({ success: false, error: 'This action is only available for Shopee stores' });
+      }
+      try {
+        const result = await handler.run(store, req.body);
+        return res.status(200).json({ success: true, ...result });
+      } catch (err) {
+        // A refusal from Shopee or a bad form value is the seller's to fix,
+        // so it goes back as a 400 with the message as given.
+        if (err.badInput || err.shopeeRejected) {
+          return res.status(400).json({ success: false, error: err.message });
+        }
+        throw err;
+      }
+    }
+
     if (discountId) {
       const { data: store, error } = await supabaseAdmin
         .from('stores')
@@ -897,7 +946,8 @@ async function handlePromotions(req, res) {
     }
 
     const status = PROMOTION_STATUSES.includes(statusRaw) ? statusRaw : 'ongoing';
-    const stores = await loadPromotions(user.id, status);
+    const kind = ['discount', 'voucher'].includes(kindRaw) ? kindRaw : 'all';
+    const stores = await loadPromotions(user.id, status, kind);
     return res.status(200).json({ success: true, status, stores, fetchedAt: new Date().toISOString() });
   } catch (err) {
     console.error('[promotions] failed', err);

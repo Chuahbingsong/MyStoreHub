@@ -11,6 +11,7 @@ import {
   Pencil,
   RefreshCw,
   ShoppingBag,
+  Ticket,
   TicketPercent,
   Truck,
   X,
@@ -640,22 +641,40 @@ export default function Settings() {
 
       <section className="px-4 py-3">
         <h2 className="mb-2 font-semibold text-[#1F2937]">{t('settings.promotions.title')}</h2>
+        <div className="space-y-2">
         <button
           type="button"
-          onClick={() => navigate('/promotions')}
+          onClick={() => navigate('/discounts')}
           className="flex w-full items-center gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 text-left shadow-sm transition-colors hover:bg-[#FAFAF9]"
         >
           <TicketPercent className="h-5 w-5 shrink-0 text-[#6B7280]" />
           <span className="min-w-0 flex-1">
             <span className="block text-sm font-medium text-[#1F2937]">
-              {t('settings.promotions.label')}
+              {t('settings.promotions.discountsLabel')}
             </span>
             <span className="block text-xs text-[#6B7280]">
-              {t('settings.promotions.description')}
+              {t('settings.promotions.discountsDescription')}
             </span>
           </span>
           <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
         </button>
+        <button
+          type="button"
+          onClick={() => navigate('/vouchers')}
+          className="flex w-full items-center gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 text-left shadow-sm transition-colors hover:bg-[#FAFAF9]"
+        >
+          <Ticket className="h-5 w-5 shrink-0 text-[#6B7280]" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-[#1F2937]">
+              {t('settings.promotions.vouchersLabel')}
+            </span>
+            <span className="block text-xs text-[#6B7280]">
+              {t('settings.promotions.vouchersDescription')}
+            </span>
+          </span>
+          <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+        </button>
+        </div>
       </section>
 
       <section className="px-4 py-3">
