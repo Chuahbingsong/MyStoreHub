@@ -21,6 +21,7 @@ import { handleTikTokWebhook } from './_lib/tiktokWebhook.js';
 import { sendTestPush } from './_lib/pushNotify.js';
 import { handleGetToken, handleBuyerOrders } from './_lib/buyerdesk.js';
 import { mergePdfBuffers } from './_lib/awbMerge.js';
+import { loadPromotions, shopeeDiscountItems, PROMOTION_STATUSES } from './_lib/promotions.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -72,9 +73,12 @@ function handler(req, res) {
   // Not TikTok-specific: Settings' "Send test notification" button. Lives here
   // only because of the Hobby plan's 12-function cap (see api/website.js).
   if (action === 'test-push') return handleTestPush(req, res);
+  // Not TikTok-specific either: the Discounts & vouchers page (all platforms,
+  // read-only). Same 12-function-cap reason.
+  if (action === 'promotions') return handlePromotions(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push or webhook',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push, promotions or webhook',
   });
 }
 
@@ -848,4 +852,55 @@ async function handleTestPush(req, res) {
   const result = await sendTestPush(user.id, endpoint);
   if (!result.ok) return res.status(500).json({ success: false, error: result.error, devices: [] });
   return res.status(200).json({ success: true, devices: result.devices });
+}
+
+// POST /api/tiktok?action=promotions  { status: 'ongoing'|'upcoming'|'expired' }
+//   -> { success, stores: [{ storeId, shopName, platform, discounts, vouchers, errors }] }
+// POST /api/tiktok?action=promotions  { store_id, discount_id }   (Shopee only)
+//   -> { success, items: [...] }  the products in one Shopee discount
+// Read-only: every platform call behind this is a list/get. See
+// api/_lib/promotions.js.
+async function handlePromotions(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) return res.status(401).json({ success: false, error: 'Unauthorized' });
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error('[promotions] auth verification failed', authError);
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  const { status: statusRaw, store_id: storeId, discount_id: discountId } = req.body ?? {};
+
+  try {
+    if (discountId) {
+      const { data: store, error } = await supabaseAdmin
+        .from('stores')
+        .select('*')
+        .eq('id', storeId ?? '')
+        .eq('user_id', user.id)
+        .eq('platform', 'shopee')
+        .maybeSingle();
+      if (error) throw new Error(`Failed to load store: ${error.message}`);
+      if (!store) return res.status(404).json({ success: false, error: 'No matching Shopee store found' });
+      const items = await shopeeDiscountItems(store, String(discountId));
+      return res.status(200).json({ success: true, items });
+    }
+
+    const status = PROMOTION_STATUSES.includes(statusRaw) ? statusRaw : 'ongoing';
+    const stores = await loadPromotions(user.id, status);
+    return res.status(200).json({ success: true, status, stores, fetchedAt: new Date().toISOString() });
+  } catch (err) {
+    console.error('[promotions] failed', err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to load promotions' });
+  }
 }

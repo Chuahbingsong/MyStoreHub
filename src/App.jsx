@@ -15,6 +15,7 @@ import RevenueBreakdown from '@/pages/RevenueBreakdown'
 import Settings from '@/pages/Settings'
 import Scan from '@/pages/Scan'
 import Shipping from '@/pages/Shipping'
+import Promotions from '@/pages/Promotions'
 
 function App() {
   return (
@@ -75,6 +76,14 @@ function App() {
           element={
             <AppShell>
               <Boost />
+            </AppShell>
+          }
+        />
+        <Route
+          path="/promotions"
+          element={
+            <AppShell>
+              <Promotions />
             </AppShell>
           }
         />
