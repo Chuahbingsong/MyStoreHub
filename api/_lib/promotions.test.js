@@ -151,3 +151,32 @@ test('bundle and add-on lists map to rows, with the right list filters', async (
   assert.match(seen[0], /time_status=2/);
   assert.match(seen[1], /promotion_status=ongoing/);
 });
+
+test('matchOrderItems matches by id first, then by product of the same kind', async () => {
+  const { matchOrderItems, summariseTally } = await import('./promotionActions.js');
+  const order = {
+    item_list: [
+      { item_id: 1, promotion_type: 'product_promotion', promotion_id: 999 },
+      { item_id: 2, promotion_type: 'flash_sale', promotion_id: 5 },
+    ],
+  };
+  const byProduct = matchOrderItems(order, { id: '123', kind: 'discount', productIds: new Set(['1', '2']) });
+  assert.equal(byProduct.by, 'product');
+  assert.equal(byProduct.items.length, 1);
+  assert.equal(byProduct.items[0].item_id, 1);
+
+  const byId = matchOrderItems(order, { id: '999', kind: 'discount', productIds: new Set() });
+  assert.equal(byId.by, 'id');
+
+  // A flash deal on a discount product is not this discount.
+  assert.equal(matchOrderItems({ item_list: [order.item_list[1]] }, { id: '123', kind: 'discount', productIds: new Set(['2']) }), null);
+
+  const addon = matchOrderItems(
+    { item_list: [{ item_id: 7, promotion_type: 'add_on_deal_sub', add_on_deal_id: 42 }] },
+    { id: '42', kind: 'addon', productIds: new Set() }
+  );
+  assert.equal(addon.by, 'id');
+
+  const seen = summariseTally({ ordersRead: 2, itemsRead: 3, types: { none: 1, flash_sale: 2 }, ids: { 'flash_sale:5': 2 } });
+  assert.deepEqual(seen.ids, [{ type: 'flash_sale', promotionId: '5', count: 2 }]);
+});
