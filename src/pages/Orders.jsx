@@ -1922,8 +1922,6 @@ export default function Orders() {
 
         await finalizeAwbDelivery({ storeId, accessToken: session.access_token, orderSnList: deliveredOrderSns })
 
-        const orderCount = deliveredOrderSns.length
-        toast.success(t('orders.printAwb.downloaded', { files: fileCount, orders: orderCount }))
 
         if (data.skipped_orders?.length) {
           toast.info(t('orders.printAwb.notReady', { count: data.skipped_orders.length }))
@@ -1978,22 +1976,14 @@ export default function Orders() {
         return
       }
 
-      const { ok, error, data } = await postOrderAction(session, order, 'ship')
+      const { ok, error } = await postOrderAction(session, order, 'ship')
       if (!ok) {
         toast.error(error || t('orders.pack.error'))
         return
       }
 
-      // Lazada's and TikTok's success is the server's read-back, which
-      // carries the tracking number the platform allocated — show it so the
-      // seller can match the parcel.
-      toast.success(
-        order.platform === 'Lazada'
-          ? t('orders.pack.successLazada', { tracking: data?.trackingNumber ?? '—' })
-          : order.platform === 'TikTok'
-            ? t('orders.pack.successTikTok', { tracking: data?.trackingNumber ?? '—' })
-            : t('orders.pack.success')
-      )
+      // No success popup: the refetch moves the order to its new status and
+      // shows the tracking number on the card. Only failures toast.
       await refetchOrders()
     } catch (err) {
       console.error('[pack-order] request failed', err)
@@ -2023,7 +2013,6 @@ export default function Orders() {
         return
       }
 
-      toast.success(t('orders.rts.success'))
       await refetchOrders()
     } catch (err) {
       console.error('[ready-to-ship] request failed', err)
@@ -2056,7 +2045,6 @@ export default function Orders() {
         return false
       }
 
-      if (!silent) toast.success(t('orders.ship.success'))
       if (!skipRefetch) await refetchOrders()
       return true
     } catch (err) {
@@ -2095,7 +2083,6 @@ export default function Orders() {
         return false
       }
 
-      if (!silent) toast.success(t('orders.cancel.success'))
       if (!skipRefetch) await refetchOrders()
       return true
     } catch (err) {
@@ -2175,8 +2162,6 @@ export default function Orders() {
       // celebratory success, so it reads as "nothing for you to do here".
       if (data?.already_resolved) {
         toast.info(data.message || t('orders.buyerCancel.alreadyResolved'))
-      } else {
-        toast.success(data?.message || t(`orders.buyerCancel.success.${decisionKey}`))
       }
     } catch (err) {
       console.error('[buyer-cancel] request failed', err)
@@ -2205,10 +2190,12 @@ export default function Orders() {
         if (ok) succeeded += 1
       }
 
-      if (succeeded > 0) {
-        toast.success(t('orders.bulk.shipped', { succeeded, total: realOrders.length }))
-      } else {
+      // Silent when every order went through; only a partial or full
+      // failure needs the seller's attention.
+      if (succeeded === 0) {
         toast.error(t('orders.bulk.shipError'))
+      } else if (succeeded < realOrders.length) {
+        toast.warning(t('orders.bulk.shipped', { succeeded, total: realOrders.length }))
       }
 
       await refetchOrders()
@@ -2246,10 +2233,10 @@ export default function Orders() {
         if (ok) succeeded += 1
       }
 
-      if (succeeded > 0) {
-        toast.success(t('orders.bulk.cancelled', { succeeded, total: realOrders.length }))
-      } else {
+      if (succeeded === 0) {
         toast.error(t('orders.bulk.cancelError'))
+      } else if (succeeded < realOrders.length) {
+        toast.warning(t('orders.bulk.cancelled', { succeeded, total: realOrders.length }))
       }
 
       await refetchOrders()

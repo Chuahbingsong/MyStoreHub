@@ -295,20 +295,12 @@ export default function BulkPrint() {
 
   // Keeps a just-printed group's card visible with its ✓ state even though
   // awb_printed now excludes it from fetchData()'s query.
-  function markGroupPrintedInUI(section, group, printedCount) {
+  function markGroupPrintedInUI(section, group) {
     setPrintedKeys((prev) => new Set(prev).add(group.key))
     setPrintedSections((prev) =>
       prev.some((s) => s.groups.some((g) => g.key === group.key))
         ? prev
         : [...prev, { ...section, groups: [group] }]
-    )
-    toast.success(
-      t('bulkPrint.printedToast', {
-        count: printedCount,
-        courier: group.allCouriers
-          ? t('bulkPrint.allCouriers')
-          : group.courier ?? t('bulkPrint.unknownCourier'),
-      })
     )
   }
 
@@ -317,7 +309,7 @@ export default function BulkPrint() {
     await confirmPendingAwbPrint()
     // The merged run has no single section/group to tick off — its cards just
     // disappear on refetch once the orders are marked printed.
-    if (meta && !meta.mergedAll) markGroupPrintedInUI(meta.section, meta.group, meta.printedCount)
+    if (meta && !meta.mergedAll) markGroupPrintedInUI(meta.section, meta.group)
     await fetchData()
   }
 
@@ -385,8 +377,6 @@ export default function BulkPrint() {
         })),
         meta: { mergedAll: true, printedCount },
       })
-
-      toast.success(t('bulkPrint.mergedToast', { count: printedCount }))
 
       if (data.remaining_unprinted > 0) {
         toast.info(t('bulkPrint.remainingToast', { count: data.remaining_unprinted }))
@@ -497,7 +487,7 @@ export default function BulkPrint() {
       })
 
       if (!isNativePlatform()) {
-        markGroupPrintedInUI(section, group, printedCount)
+        markGroupPrintedInUI(section, group)
         await fetchData()
       }
     } catch (err) {
