@@ -4,6 +4,7 @@ import { ensureFreshToken } from './shopeeSync.js';
 import { getValidLazadaToken } from './lazada.js';
 import { COUNTRY_GATEWAYS, loadShopCredentials as loadLazadaShop } from './lazadaSync.js';
 import { shopeeGet, lazadaGet, mapLimit, nowUnix, num, toIso } from './promotions.js';
+import { BUNDLE_RULE_TYPE } from './promotionDeals.js';
 
 // Writes and lookups for the Discounts and Vouchers pages.
 //
@@ -14,7 +15,8 @@ import { shopeeGet, lazadaGet, mapLimit, nowUnix, num, toIso } from './promotion
 // "Orders that used it" reads the orders we already sync for the store
 // (within the promotion's dates), then asks the platform which of them
 // carried this promotion:
-//   - Shopee discount: get_order_detail's item_list[].promotion_id
+//   - Shopee discount, bundle deal, add-on deal: get_order_detail's
+//                      item_list[].promotion_id (add-on: add_on_deal_id)
 //   - Shopee voucher:  the order's escrow (payment) detail, which lists the
 //                      seller voucher code the buyer used
 //   - Lazada voucher:  /orders/items/get, whose items carry the voucher code
@@ -258,6 +260,169 @@ export async function removeShopeeVoucher(store, { voucherId, status }) {
   throw badInput('An ended voucher cannot be deleted');
 }
 
+/* ------------------------ Shopee bundle deal writes ------------------------ */
+
+/**
+ * The bundle form's rule as Shopee's fields. `tiers` is
+ * [{ minAmount, value }], lowest quantity first; the first tier is the main
+ * rule and the rest go in additional_tiers.
+ */
+export function toBundleRule({ ruleKind, tiers }) {
+  const ruleType = BUNDLE_RULE_TYPE[ruleKind];
+  if (!ruleType) throw badInput('Pick how the bundle is priced');
+  const list = (tiers ?? []).filter((t) => t && t.minAmount !== '' && t.minAmount != null);
+  if (list.length === 0) throw badInput('Add at least one tier');
+  if (list.length > 3) throw badInput('A bundle can have at most 3 tiers');
+  const fields = list.map((t, i) => {
+    const qty = Number(t.minAmount);
+    if (!Number.isInteger(qty) || qty < 2) throw badInput(`Tier ${i + 1}: buy at least 2 items`);
+    const value = Number(t.value);
+    if (!Number.isFinite(value) || value <= 0) throw badInput(`Tier ${i + 1}: enter a value above 0`);
+    if (ruleType === 2 && value >= 100) throw badInput(`Tier ${i + 1}: percent off must be below 100`);
+    const tier = { min_amount: qty };
+    if (ruleType === 1) tier.fix_price = Math.round(value * 100) / 100;
+    if (ruleType === 2) tier.discount_percentage = Math.round(value);
+    if (ruleType === 3) tier.discount_value = Math.round(value * 100) / 100;
+    return tier;
+  });
+  for (let i = 1; i < fields.length; i += 1) {
+    if (fields[i].min_amount <= fields[i - 1].min_amount) throw badInput('Each tier must need more items than the one before');
+  }
+  const [main, ...more] = fields;
+  return { rule_type: ruleType, ...main, additional_tiers: more };
+}
+
+function bundleBody(form, status) {
+  const body = { ...toBundleRule(form) };
+  if (!form.name || !String(form.name).trim()) throw badInput('Name is required');
+  body.name = String(form.name).trim().slice(0, 25);
+  if (form.start && status !== 'ongoing') body.start_time = unixOf(form.start, 'Start');
+  if (form.end) body.end_time = unixOf(form.end, 'End');
+  const limit = Number(form.purchaseLimit);
+  body.purchase_limit = Number.isInteger(limit) && limit > 0 ? limit : 0;
+  return body;
+}
+
+export async function editShopeeBundle(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const body = { bundle_deal_id: Number(form.dealId), ...bundleBody(form, form.status) };
+  await shopeePost(fresh, '/api/v2/bundle_deal/update_bundle_deal', body);
+  return { dealId: String(form.dealId), itemErrors: [] };
+}
+
+export async function duplicateShopeeBundle(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const body = bundleBody(form, 'upcoming');
+  if (!body.start_time || !body.end_time) throw badInput('Start and end are required');
+  const created = await shopeePost(fresh, '/api/v2/bundle_deal/add_bundle_deal', body);
+  const dealId = created.response?.bundle_deal_id;
+  if (!dealId) throw new Error('Shopee did not return the new bundle deal');
+
+  let errors = [];
+  const ids = (form.itemIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  for (let i = 0; i < ids.length; i += 50) {
+    const data = await shopeePost(fresh, '/api/v2/bundle_deal/add_bundle_deal_item', {
+      bundle_deal_id: dealId,
+      item_list: ids.slice(i, i + 50).map((item_id) => ({ item_id, status: 1 })),
+    });
+    errors = errors.concat(itemErrors(data));
+  }
+  return { dealId: String(dealId), itemErrors: errors };
+}
+
+/* ------------------------- Shopee add-on deal writes ------------------------ */
+
+function toSubItemList(subItems, promotionType) {
+  return (subItems ?? []).map((s) => {
+    const entry = { item_id: Number(s.itemId), model_id: Number(s.modelId) || 0, status: 1 };
+    const limit = Number(s.limit);
+    entry.sub_item_limit = Number.isInteger(limit) && limit > 0 ? limit : 1;
+    // Gifts are free, so only the add-on discount carries a price.
+    if (Number(promotionType) !== 1) {
+      entry.sub_item_input_price = price(s.addOnPrice, `Add-on price for ${s.name ?? s.itemId}`);
+    }
+    return entry;
+  });
+}
+
+function addOnBody(form, status) {
+  const body = {};
+  if (!form.name || !String(form.name).trim()) throw badInput('Name is required');
+  body.add_on_deal_name = String(form.name).trim().slice(0, 25);
+  if (form.start && status !== 'ongoing') body.start_time = unixOf(form.start, 'Start');
+  if (form.end) body.end_time = unixOf(form.end, 'End');
+  const limit = Number(form.purchaseLimit);
+  if (Number.isInteger(limit) && limit > 0) body.promotion_purchase_limit = limit;
+  if (Number(form.promotionType) === 1) {
+    body.purchase_min_spend = price(form.minSpend, 'Minimum spend');
+    const gifts = Number(form.giftNum);
+    if (!Number.isInteger(gifts) || gifts < 1) throw badInput('Gifts per order must be 1 or more');
+    body.per_gift_num = gifts;
+  }
+  return body;
+}
+
+export async function editShopeeAddOn(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const dealId = Number(form.dealId);
+  await shopeePost(fresh, '/api/v2/add_on_deal/update_add_on_deal', { add_on_deal_id: dealId, ...addOnBody(form, form.status) });
+
+  let errors = [];
+  if (form.subItems && form.subItems.length > 0) {
+    const data = await shopeePost(fresh, '/api/v2/add_on_deal/update_add_on_deal_sub_item', {
+      add_on_deal_id: dealId,
+      sub_item_list: toSubItemList(form.subItems, form.promotionType),
+    });
+    errors = itemErrors(data);
+  }
+  return { dealId: String(dealId), itemErrors: errors };
+}
+
+export async function duplicateShopeeAddOn(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const body = { ...addOnBody(form, 'upcoming'), promotion_type: Number(form.promotionType) === 1 ? 1 : 0 };
+  if (!body.start_time || !body.end_time) throw badInput('Start and end are required');
+  const subList = toSubItemList(form.subItems, form.promotionType);
+  const created = await shopeePost(fresh, '/api/v2/add_on_deal/add_add_on_deal', body);
+  const dealId = created.response?.add_on_deal_id;
+  if (!dealId) throw new Error('Shopee did not return the new add-on deal');
+
+  let errors = [];
+  const mainIds = (form.mainItemIds ?? []).map(Number).filter((n) => Number.isFinite(n) && n > 0);
+  for (let i = 0; i < mainIds.length; i += 50) {
+    const data = await shopeePost(fresh, '/api/v2/add_on_deal/add_add_on_deal_main_item', {
+      add_on_deal_id: dealId,
+      main_item_list: mainIds.slice(i, i + 50).map((item_id) => ({ item_id, status: 1 })),
+    });
+    errors = errors.concat(itemErrors(data));
+  }
+  for (let i = 0; i < subList.length; i += 50) {
+    const data = await shopeePost(fresh, '/api/v2/add_on_deal/add_add_on_deal_sub_item', {
+      add_on_deal_id: dealId,
+      sub_item_list: subList.slice(i, i + 50),
+    });
+    errors = errors.concat(itemErrors(data));
+  }
+  return { dealId: String(dealId), itemErrors: errors };
+}
+
+/** Upcoming deals are deleted; running ones can only be ended now. */
+export async function removeShopeeDeal(store, { dealKind, dealId, status }) {
+  const fresh = await ensureFreshToken(store);
+  const api = dealKind === 'bundle' ? 'bundle_deal' : dealKind === 'addon' ? 'add_on_deal' : null;
+  if (!api) throw badInput('Unknown deal type');
+  const idField = dealKind === 'bundle' ? 'bundle_deal_id' : 'add_on_deal_id';
+  if (status === 'ongoing') {
+    await shopeePost(fresh, `/api/v2/${api}/end_${api}`, { [idField]: Number(dealId) });
+    return { ended: true };
+  }
+  if (status === 'upcoming') {
+    await shopeePost(fresh, `/api/v2/${api}/delete_${api}`, { [idField]: Number(dealId) });
+    return { deleted: true };
+  }
+  throw badInput('An ended deal cannot be deleted');
+}
+
 /* -------------------------- Orders that used it --------------------------- */
 
 /** True when `needle` appears as a whole value anywhere inside `obj`. */
@@ -303,8 +468,10 @@ async function shopeeOrdersWithDiscount(store, orderSns, discountId, deadline) {
       response_optional_fields: 'item_list',
     });
     for (const order of data.response?.order_list ?? []) {
-      const items = (order.item_list ?? []).filter(
-        (it) => String(it.promotion_id ?? '') === String(discountId) || String(it.promotion_group_id ?? '') === String(discountId)
+      // Discounts and bundle deals tag the item with promotion_id; add-on
+      // deals also carry add_on_deal_id on both the main and add-on items.
+      const items = (order.item_list ?? []).filter((it) =>
+        [it.promotion_id, it.promotion_group_id, it.add_on_deal_id].some((x) => x != null && String(x) === String(discountId))
       );
       if (items.length) {
         matched.set(
@@ -389,7 +556,8 @@ async function lazadaOrdersWithVoucher(store, orderIds, voucher, deadline) {
  */
 export async function ordersUsingPromotion(store, promo) {
   const supported =
-    (store.platform === 'shopee' && (promo.kind === 'discount' || (promo.kind === 'voucher' && promo.code))) ||
+    (store.platform === 'shopee' &&
+      (['discount', 'addon', 'bundle'].includes(promo.kind) || (promo.kind === 'voucher' && promo.code))) ||
     (store.platform === 'lazada' && promo.kind === 'voucher');
   if (!supported) return { unsupported: true, orders: [], scanned: 0, capped: false };
 
@@ -402,7 +570,7 @@ export async function ordersUsingPromotion(store, promo) {
   if (store.platform === 'shopee') {
     const fresh = await ensureFreshToken(store);
     matched =
-      promo.kind === 'discount'
+      promo.kind !== 'voucher'
         ? await shopeeOrdersWithDiscount(fresh, ids, promo.id, deadline)
         : await shopeeOrdersWithVoucher(fresh, ids, promo.code, deadline);
   } else {

@@ -9,9 +9,11 @@ import { describeRequestError } from '@/lib/apiBase'
 import { PLATFORM_DISPLAY, platformLabel } from '@/lib/orderDisplay'
 import { postPromotions } from './promotions/api'
 import { DiscountFormDialog, OrdersDialog, RemoveDialog, VoucherFormDialog } from './promotions/PromotionDialogs'
+import { DealFormDialog, DealProducts } from './promotions/DealDialogs'
 
 // Discounts page and Vouchers page — one component, two routes (kind =
-// 'discount' | 'voucher'). Lists are read LIVE from Shopee, Lazada and TikTok
+// 'discount' | 'voucher'). The Discounts page also lists Shopee Add-on Deals
+// and Bundle Deals (api/_lib/promotionDeals.js). Lists are read LIVE from Shopee, Lazada and TikTok
 // on load (nothing stored); see api/_lib/promotions.js. Shopee rows can be
 // edited, duplicated and deleted (or ended, when running); every row that the
 // platform can trace offers "Orders" — the synced orders that used it. See
@@ -28,8 +30,12 @@ const KNOWN_TYPES = new Set([
   'tiktok_fixed_price',
   'tiktok_direct_discount',
   'tiktok_flashsale',
+  'add_on_deal',
+  'gift_with_min_spend',
+  'bundle_deal',
 ])
-const KNOWN_DETAILS = new Set(['amountOff', 'percentOff', 'coinsBack', 'capped', 'minSpend'])
+const KNOWN_DETAILS = new Set(['amountOff', 'percentOff', 'coinsBack', 'capped', 'minSpend', 'bundleFixed', 'bundlePercent', 'bundleAmount'])
+const DEAL_KINDS = new Set(['addon', 'bundle'])
 
 function PlatformBadge({ platform }) {
   const label = platformLabel(platform)
@@ -117,7 +123,7 @@ function PromoRow({ promo, store, nowMs, onAction }) {
   const typeText = t(`promotions.types.${KNOWN_TYPES.has(promo.typeLabel) ? promo.typeLabel : 'other'}`)
   const details = (promo.detail ?? [])
     .filter((d) => KNOWN_DETAILS.has(d.key) && d.value != null)
-    .map((d) => t(`promotions.detail.${d.key}`, { value: d.value }))
+    .map((d) => t(`promotions.detail.${d.key}`, { value: d.value, count: d.count }))
 
   let timing = null
   if (promo.status === 'ongoing' && promo.end) {
@@ -141,10 +147,12 @@ function PromoRow({ promo, store, nowMs, onAction }) {
     }
   }
 
-  const canExpand = platform === 'shopee' && promo.kind === 'discount'
+  const isDeal = DEAL_KINDS.has(promo.kind)
+  const canExpand = platform === 'shopee' && (promo.kind === 'discount' || isDeal)
   const canWrite = platform === 'shopee'
   const canOrders =
-    (platform === 'shopee' && (promo.kind === 'discount' || promo.code)) || (platform === 'lazada' && promo.kind === 'voucher')
+    (platform === 'shopee' && (promo.kind === 'discount' || isDeal || promo.code)) ||
+    (platform === 'lazada' && promo.kind === 'voucher')
   const actionBtn = 'flex items-center gap-1 text-[11px] font-medium'
 
   return (
@@ -187,7 +195,8 @@ function PromoRow({ promo, store, nowMs, onAction }) {
             {open ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
             {open ? t('promotions.hideProducts') : t('promotions.showProducts')}
           </button>
-          {open && <DiscountProducts storeId={storeId} discountId={promo.id} />}
+          {open &&
+            (isDeal ? <DealProducts storeId={storeId} promo={promo} /> : <DiscountProducts storeId={storeId} discountId={promo.id} />)}
         </>
       )}
       {(canWrite || canOrders) && (
@@ -278,6 +287,28 @@ function StoreCard({ store, kind, nowMs, onAction }) {
               onAction={(action, promo) => onAction(action, promo, store)}
             />
           )}
+          {/* Add-on and bundle deals are Shopee features; Lazada and TikTok
+              have no API for them, so their stores skip these sections. */}
+          {kind !== 'voucher' && store.platform === 'shopee' && (
+            <>
+              <Section
+                title={t('promotions.addOnDeals')}
+                list={store.addons ?? []}
+                error={store.errors?.addons}
+                store={store}
+                nowMs={nowMs}
+                onAction={(action, promo) => onAction(action, promo, store)}
+              />
+              <Section
+                title={t('promotions.bundleDeals')}
+                list={store.bundles ?? []}
+                error={store.errors?.bundles}
+                store={store}
+                nowMs={nowMs}
+                onAction={(action, promo) => onAction(action, promo, store)}
+              />
+            </>
+          )}
           {kind !== 'discount' && (
             <Section
               title={t('promotions.vouchers')}
@@ -359,6 +390,8 @@ export default function Promotions({ kind = 'discount' }) {
   const stores = current?.stores ?? []
   const title = kind === 'voucher' ? t('promotions.vouchersTitle') : t('promotions.discountsTitle')
   const formTarget = dialog && (dialog.action === 'edit' || dialog.action === 'duplicate') ? dialog : null
+  const dealTarget = formTarget && DEAL_KINDS.has(formTarget.promo.kind) ? formTarget : null
+  const plainTarget = dealTarget ? null : formTarget
 
   return (
     <div className="pb-24">
@@ -422,10 +455,11 @@ export default function Promotions({ kind = 'discount' }) {
       )}
 
       {kind === 'discount' ? (
-        <DiscountFormDialog target={formTarget} onClose={closeDialog} onSaved={afterChange} />
+        <DiscountFormDialog target={plainTarget} onClose={closeDialog} onSaved={afterChange} />
       ) : (
-        <VoucherFormDialog target={formTarget} onClose={closeDialog} onSaved={afterChange} />
+        <VoucherFormDialog target={plainTarget} onClose={closeDialog} onSaved={afterChange} />
       )}
+      <DealFormDialog target={dealTarget} onClose={closeDialog} onSaved={afterChange} />
       <RemoveDialog key={dialog?.action === 'remove' ? `${dialog.store.storeId}:${dialog.promo.id}` : 'none'} target={dialog?.action === 'remove' ? dialog : null} onClose={closeDialog} onDone={afterChange} />
       <OrdersDialog target={dialog?.action === 'orders' ? dialog : null} onClose={closeDialog} />
     </div>

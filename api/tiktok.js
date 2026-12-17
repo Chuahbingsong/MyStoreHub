@@ -30,8 +30,14 @@ import {
   editShopeeVoucher,
   duplicateShopeeVoucher,
   removeShopeeVoucher,
+  editShopeeBundle,
+  duplicateShopeeBundle,
+  editShopeeAddOn,
+  duplicateShopeeAddOn,
+  removeShopeeDeal,
   ordersUsingPromotion,
 } from './_lib/promotionActions.js';
+import { dealDetail } from './_lib/promotionDeals.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -879,6 +885,12 @@ const PROMOTION_OPS = {
   edit_voucher: { shopeeOnly: true, run: (store, b) => editShopeeVoucher(store, b.form ?? {}) },
   duplicate_voucher: { shopeeOnly: true, run: (store, b) => duplicateShopeeVoucher(store, b.form ?? {}) },
   delete_voucher: { shopeeOnly: true, run: (store, b) => removeShopeeVoucher(store, b.form ?? {}) },
+  deal_detail: { shopeeOnly: true, run: (store, b) => dealDetail(store, b.deal_kind, b.deal_id) },
+  edit_bundle: { shopeeOnly: true, run: (store, b) => editShopeeBundle(store, b.form ?? {}) },
+  duplicate_bundle: { shopeeOnly: true, run: (store, b) => duplicateShopeeBundle(store, b.form ?? {}) },
+  edit_addon: { shopeeOnly: true, run: (store, b) => editShopeeAddOn(store, b.form ?? {}) },
+  duplicate_addon: { shopeeOnly: true, run: (store, b) => duplicateShopeeAddOn(store, b.form ?? {}) },
+  delete_deal: { shopeeOnly: true, run: (store, b) => removeShopeeDeal(store, b.form ?? {}) },
   orders: { shopeeOnly: false, run: (store, b) => ordersUsingPromotion(store, b.promo ?? {}) },
 };
 

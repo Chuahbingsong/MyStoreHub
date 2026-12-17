@@ -9,39 +9,13 @@ import { useTranslation } from '@/lib/i18n/I18nContext'
 import { useDateTime } from '@/lib/i18n/datetime'
 import { describeRequestError } from '@/lib/apiBase'
 import { postPromotions } from './api'
+import { DIALOG_CLASS, duplicateTimes, fromLocalInput, toLocalInput } from './formUtils'
 
 // Dialogs behind the Edit / Duplicate / Delete / Orders buttons on the
 // Discounts and Vouchers pages. Edit, Duplicate and Delete are Shopee only;
 // the server refuses them for other platforms too.
 
-const DIALOG_CLASS = 'max-h-[90vh] overflow-y-auto border border-[#E8E6E1] bg-white p-4 shadow-xl sm:max-w-lg'
-
-// <input type="datetime-local"> works in the device's local time.
-function toLocalInput(iso) {
-  if (!iso) return ''
-  const d = new Date(iso)
-  if (Number.isNaN(d.getTime())) return ''
-  const pad = (n) => String(n).padStart(2, '0')
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`
-}
-
-function fromLocalInput(value) {
-  if (!value) return null
-  const d = new Date(value)
-  return Number.isNaN(d.getTime()) ? null : d.toISOString()
-}
-
-// A copy starts a little in the future (Shopee refuses start times in the
-// past) and keeps the original's end if that is still ahead, else runs 30 days.
-function duplicateTimes(promo) {
-  const start = new Date(Date.now() + 15 * 60_000)
-  start.setSeconds(0, 0)
-  const origEnd = promo.end ? new Date(promo.end) : null
-  const end = origEnd && origEnd.getTime() > start.getTime() + 3600_000 ? origEnd : new Date(start.getTime() + 30 * 86400_000)
-  return { start: start.toISOString(), end: end.toISOString() }
-}
-
-function Field({ label, children, hint }) {
+export function Field({ label, children, hint }) {
   return (
     <div className="space-y-1">
       <Label className="text-xs text-[#374151]">{label}</Label>
@@ -51,7 +25,7 @@ function Field({ label, children, hint }) {
   )
 }
 
-function Loading() {
+export function Loading() {
   const { t } = useTranslation()
   return (
     <div className="flex items-center justify-center gap-2 py-10 text-sm text-[#6B7280]">
@@ -61,7 +35,7 @@ function Loading() {
   )
 }
 
-function ErrorBox({ message }) {
+export function ErrorBox({ message }) {
   if (!message) return null
   return <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">{message}</div>
 }
@@ -449,10 +423,11 @@ export function RemoveDialog({ target, onClose, onDone }) {
     setBusy(true)
     setError(null)
     try {
+      const isDeal = promo.kind === 'addon' || promo.kind === 'bundle'
       const data = await postPromotions({
-        op: promo.kind === 'discount' ? 'delete_discount' : 'delete_voucher',
+        op: isDeal ? 'delete_deal' : promo.kind === 'discount' ? 'delete_discount' : 'delete_voucher',
         store_id: target.store.storeId,
-        form: { discountId: promo.id, voucherId: promo.id, status: promo.status },
+        form: { discountId: promo.id, voucherId: promo.id, dealId: promo.id, dealKind: promo.kind, status: promo.status },
       })
       toast.success(data.ended ? t('promotions.remove.endedToast') : t('promotions.remove.deletedToast'))
       onDone()
