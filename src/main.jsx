@@ -20,7 +20,7 @@ createRoot(document.getElementById('root')).render(
       <I18nProvider>
         <BrowserRouter>
           <App />
-          <Toaster />
+          <Toaster position="top-center" />
         </BrowserRouter>
       </I18nProvider>
     </QueryClientProvider>

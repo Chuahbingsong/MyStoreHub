@@ -1632,18 +1632,10 @@ export default function Orders() {
       setHasMorePending(Boolean(result.data?.hasMore))
       autoSyncErrorShownRef.current = false
 
+      // No success popup: the "Updated just now" label beside Sync already
+      // confirms it. Only a partial failure needs the seller's attention.
       if (result.partial) {
         toast.error(result.message || t('orders.sync.partial'))
-      } else {
-        const count = result.data.synced ?? 0
-        // Two whole sentences rather than a suffix concatenated onto one:
-        // the trailing clause cannot be appended to a Chinese sentence and
-        // still read as grammar.
-        toast.success(
-          result.data.hasMore
-            ? t('orders.sync.successMore', { count })
-            : t('orders.sync.success', { count })
-        )
       }
     } catch (err) {
       console.error('[sync] unexpected error during manual sync', err)
