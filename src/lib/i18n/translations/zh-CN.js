@@ -1156,8 +1156,8 @@ export default {
       scanned_other: '已检查该活动期间同步的 {{count}} 笔订单。',
       scannedCapped_one: '已检查该期间最新的 {{count}} 笔同步订单。',
       scannedCapped_other: '已检查该期间最新的 {{count}} 笔同步订单，较早的订单可能未列出。',
-      byProduct_one: '{{count}} 个按商品匹配：Shopee 记在同类活动下，但编号不同。',
-      byProduct_other: '{{count}} 个按商品匹配：Shopee 记在同类活动下，但编号不同。',
+      byProduct_one: '{{count}} 个按本活动的商品匹配，因为 Shopee 订单不标明是哪个活动。',
+      byProduct_other: '{{count}} 个按本活动的商品匹配，因为 Shopee 订单不标明是哪个活动。',
       seen_one: 'Shopee 返回了 {{count}} 个订单。商品上的活动：{{types}}。',
       seen_other: 'Shopee 返回了 {{count}} 个订单。商品上的活动：{{types}}。',
       promoTypes: {

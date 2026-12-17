@@ -459,6 +459,12 @@ function chunk(list, size) {
   return out;
 }
 
+// Shopee adds the market to some promotion types on live orders, like
+// "product_promotion_MY", so the suffix is dropped before comparing.
+export function basePromotionType(type) {
+  return String(type ?? '').replace(/_[A-Z]{2}$/, '');
+}
+
 // Which Shopee promotion_type values belong to each kind of promotion.
 const KIND_TYPES = {
   discount: (type) => type === 'product_promotion',
@@ -472,8 +478,9 @@ const KIND_TYPES = {
  *                promotion_group_id or add_on_deal_id).
  *   - 'product': Shopee gave the item the same kind of promotion but a
  *                different id, and the item is one of this promotion's
- *                products. Seen on live shops, where the ids on orders don't
- *                always line up with the ids the promotion APIs list.
+ *                products. On live MY shops the promotion_id on an order
+ *                item never matched any discount_id the discount APIs list,
+ *                so for discounts this is the usual way an order matches.
  */
 export function matchOrderItems(order, { id, kind, productIds }) {
   const byId = [];
@@ -483,7 +490,7 @@ export function matchOrderItems(order, { id, kind, productIds }) {
     const ids = [it.promotion_id, it.promotion_group_id, it.add_on_deal_id];
     if (ids.some((x) => x != null && String(x) === String(id))) {
       byId.push(it);
-    } else if (fits(String(it.promotion_type ?? '')) && productIds?.has(String(it.item_id))) {
+    } else if (fits(basePromotionType(it.promotion_type)) && productIds?.has(String(it.item_id))) {
       byProduct.push(it);
     }
   }
@@ -501,7 +508,7 @@ function tallyOrder(tally, order) {
   tally.ordersRead += 1;
   for (const it of order.item_list ?? []) {
     tally.itemsRead += 1;
-    const type = it.promotion_type ? String(it.promotion_type) : 'none';
+    const type = it.promotion_type ? basePromotionType(it.promotion_type) : 'none';
     tally.types[type] = (tally.types[type] ?? 0) + 1;
     if (type !== 'none') {
       const key = `${type}:${it.promotion_id ?? ''}`;
