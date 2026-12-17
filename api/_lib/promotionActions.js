@@ -1,0 +1,423 @@
+import { supabaseAdmin } from './supabaseAdmin.js';
+import { SHOPEE_PARTNER_ID, SHOPEE_API_BASE, generateSign as shopeeSign } from './shopee.js';
+import { ensureFreshToken } from './shopeeSync.js';
+import { getValidLazadaToken } from './lazada.js';
+import { COUNTRY_GATEWAYS, loadShopCredentials as loadLazadaShop } from './lazadaSync.js';
+import { shopeeGet, lazadaGet, mapLimit, nowUnix, num, toIso } from './promotions.js';
+
+// Writes and lookups for the Discounts and Vouchers pages.
+//
+// EDIT / DUPLICATE / DELETE are Shopee only for now: those are the v2
+// discount and voucher APIs this app already signs for. Lazada and TikTok
+// rows stay view-only on the pages.
+//
+// "Orders that used it" reads the orders we already sync for the store
+// (within the promotion's dates), then asks the platform which of them
+// carried this promotion:
+//   - Shopee discount: get_order_detail's item_list[].promotion_id
+//   - Shopee voucher:  the order's escrow (payment) detail, which lists the
+//                      seller voucher code the buyer used
+//   - Lazada voucher:  /orders/items/get, whose items carry the voucher code
+// Lazada Flexi Combo and TikTok orders don't say which promotion they used,
+// so those answer `unsupported`.
+
+const ORDER_SCAN_LIMIT = 300;
+const ORDER_TIME_BUDGET_MS = 40_000;
+
+/* ------------------------------ Shopee writes ------------------------------ */
+
+export async function shopeePost(store, path, body) {
+  const timestamp = nowUnix();
+  const sign = shopeeSign(path, timestamp, store.access_token, store.shop_id);
+  const params = new URLSearchParams({
+    partner_id: SHOPEE_PARTNER_ID,
+    timestamp: String(timestamp),
+    access_token: store.access_token,
+    shop_id: String(store.shop_id),
+    sign,
+  });
+  const response = await fetch(`${SHOPEE_API_BASE}${path}?${params.toString()}`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(body),
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok || data.error) {
+    console.error('[promotion-actions] shopee call rejected', path, data);
+    const err = new Error(data.message || data.error || `${path} rejected (HTTP ${response.status})`);
+    err.shopeeRejected = true;
+    throw err;
+  }
+  return data;
+}
+
+// Shopee answers item-level problems inside a 200 response, in error_list.
+function itemErrors(data) {
+  const list = data?.response?.error_list ?? [];
+  return list.map((e) => ({
+    itemId: e.item_id != null ? String(e.item_id) : null,
+    modelId: e.model_id != null ? String(e.model_id) : null,
+    message: e.fail_message || e.fail_error || 'Rejected',
+  }));
+}
+
+function unixOf(value, label) {
+  const n = typeof value === 'number' ? value : Math.floor(new Date(value).getTime() / 1000);
+  if (!Number.isFinite(n) || n <= 0) throw badInput(`${label} is not a valid date`);
+  return n;
+}
+
+function badInput(message) {
+  const err = new Error(message);
+  err.badInput = true;
+  return err;
+}
+
+function price(value, label) {
+  const n = Number(value);
+  if (!Number.isFinite(n) || n <= 0) throw badInput(`${label} must be a price above 0`);
+  return Math.round(n * 100) / 100;
+}
+
+/**
+ * Turns the edit form's items into Shopee's item_list. Each item is either
+ * priced per variant (model_list) or as a whole (item_promotion_price).
+ */
+export function toShopeeItemList(items) {
+  return (items ?? []).map((it) => {
+    const entry = { item_id: Number(it.itemId) };
+    const limit = Number(it.purchaseLimit);
+    entry.purchase_limit = Number.isInteger(limit) && limit > 0 ? limit : 0;
+    const models = (it.models ?? []).filter((m) => m.promoPrice != null && m.promoPrice !== '');
+    if (models.length > 0) {
+      entry.model_list = models.map((m) => ({
+        model_id: Number(m.modelId),
+        model_promotion_price: price(m.promoPrice, `Price for ${it.name ?? it.itemId}`),
+      }));
+    } else {
+      entry.item_promotion_price = price(it.promoPrice ?? it.itemPromoPrice, `Price for ${it.name ?? it.itemId}`);
+    }
+    return entry;
+  });
+}
+
+/** Edit a Shopee discount: its name and dates, and any changed item prices. */
+export async function editShopeeDiscount(store, { discountId, name, start, end, items, status }) {
+  const fresh = await ensureFreshToken(store);
+  const body = { discount_id: Number(discountId) };
+  if (name) body.discount_name = String(name).slice(0, 100);
+  // A running discount's start time can't move, so it isn't sent.
+  if (start && status !== 'ongoing') body.start_time = unixOf(start, 'Start');
+  if (end) body.end_time = unixOf(end, 'End');
+  await shopeePost(fresh, '/api/v2/discount/update_discount', body);
+
+  let errors = [];
+  if (items && items.length > 0) {
+    const data = await shopeePost(fresh, '/api/v2/discount/update_discount_item', {
+      discount_id: Number(discountId),
+      item_list: toShopeeItemList(items),
+    });
+    errors = itemErrors(data);
+  }
+  return { discountId: String(discountId), itemErrors: errors };
+}
+
+/** Copy a Shopee discount: a new discount with the same products and prices. */
+export async function duplicateShopeeDiscount(store, { name, start, end, items }) {
+  const fresh = await ensureFreshToken(store);
+  if (!name) throw badInput('Name is required');
+  const created = await shopeePost(fresh, '/api/v2/discount/add_discount', {
+    discount_name: String(name).slice(0, 100),
+    start_time: unixOf(start, 'Start'),
+    end_time: unixOf(end, 'End'),
+  });
+  const discountId = created.response?.discount_id;
+  if (!discountId) throw new Error('Shopee did not return the new discount');
+
+  let errors = [];
+  const list = toShopeeItemList(items);
+  // Shopee takes at most 50 items per add_discount_item call.
+  for (let i = 0; i < list.length; i += 50) {
+    const data = await shopeePost(fresh, '/api/v2/discount/add_discount_item', {
+      discount_id: discountId,
+      item_list: list.slice(i, i + 50),
+    });
+    errors = errors.concat(itemErrors(data));
+  }
+  return { discountId: String(discountId), itemErrors: errors };
+}
+
+/** Upcoming discounts are deleted; running ones can only be ended now. */
+export async function removeShopeeDiscount(store, { discountId, status }) {
+  const fresh = await ensureFreshToken(store);
+  if (status === 'ongoing') {
+    await shopeePost(fresh, '/api/v2/discount/end_discount', { discount_id: Number(discountId) });
+    return { ended: true };
+  }
+  if (status === 'upcoming') {
+    await shopeePost(fresh, '/api/v2/discount/delete_discount', { discount_id: Number(discountId) });
+    return { deleted: true };
+  }
+  throw badInput('An ended discount cannot be deleted');
+}
+
+/** Everything the voucher form needs, straight from get_voucher. */
+export async function shopeeVoucherForEdit(store, voucherId) {
+  const fresh = await ensureFreshToken(store);
+  const data = await shopeeGet(fresh, '/api/v2/voucher/get_voucher', { voucher_id: voucherId });
+  const v = data.response ?? {};
+  return {
+    voucherId: String(v.voucher_id ?? voucherId),
+    name: v.voucher_name ?? '',
+    code: v.voucher_code ?? '',
+    start: toIso(v.start_time),
+    end: toIso(v.end_time),
+    voucherType: num(v.voucher_type) ?? 1,
+    rewardType: num(v.reward_type) ?? 1,
+    discountAmount: num(v.discount_amount),
+    percentage: num(v.percentage),
+    maxPrice: num(v.max_price),
+    minBasketPrice: num(v.min_basket_price) ?? 0,
+    usageQuantity: num(v.usage_quantity),
+    currentUsage: num(v.current_usage),
+    itemIdList: Array.isArray(v.item_id_list) ? v.item_id_list.map(String) : [],
+    displayChannelList: Array.isArray(v.display_channel_list) ? v.display_channel_list : null,
+  };
+}
+
+function voucherBody(form, { includeType }) {
+  const body = {};
+  if (form.name) body.voucher_name = String(form.name).slice(0, 100);
+  if (form.start) body.start_time = unixOf(form.start, 'Start');
+  if (form.end) body.end_time = unixOf(form.end, 'End');
+  const qty = Number(form.usageQuantity);
+  if (form.usageQuantity != null && form.usageQuantity !== '') {
+    if (!Number.isInteger(qty) || qty <= 0) throw badInput('Usage quantity must be a whole number above 0');
+    body.usage_quantity = qty;
+  }
+  if (form.minBasketPrice != null && form.minBasketPrice !== '') {
+    const min = Number(form.minBasketPrice);
+    if (!Number.isFinite(min) || min < 0) throw badInput('Minimum spend must be 0 or more');
+    body.min_basket_price = Math.round(min * 100) / 100;
+  }
+  const rewardType = Number(form.rewardType);
+  if (rewardType === 1) {
+    if (form.discountAmount != null && form.discountAmount !== '') body.discount_amount = price(form.discountAmount, 'Amount off');
+  } else if (rewardType === 2 || rewardType === 3) {
+    if (form.percentage != null && form.percentage !== '') {
+      const pct = Number(form.percentage);
+      if (!Number.isInteger(pct) || pct <= 0 || pct > 100) throw badInput('Percentage must be a whole number from 1 to 100');
+      body.percentage = pct;
+    }
+    if (form.maxPrice != null && form.maxPrice !== '') body.max_price = price(form.maxPrice, 'Maximum discount');
+  }
+  if (includeType) {
+    body.voucher_type = Number(form.voucherType) === 2 ? 2 : 1;
+    body.reward_type = [1, 2, 3].includes(rewardType) ? rewardType : 1;
+    if (body.voucher_type === 2) body.item_id_list = (form.itemIdList ?? []).map(Number).filter(Boolean);
+    if (Array.isArray(form.displayChannelList) && form.displayChannelList.length) {
+      body.display_channel_list = form.displayChannelList;
+    }
+  }
+  return body;
+}
+
+export async function editShopeeVoucher(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const body = { voucher_id: Number(form.voucherId), ...voucherBody(form, { includeType: false }) };
+  // A running voucher's start time can't move.
+  if (form.status === 'ongoing') delete body.start_time;
+  await shopeePost(fresh, '/api/v2/voucher/update_voucher', body);
+  return { voucherId: String(form.voucherId) };
+}
+
+export async function duplicateShopeeVoucher(store, form) {
+  const fresh = await ensureFreshToken(store);
+  const code = String(form.code ?? '').trim().toUpperCase();
+  if (!/^[A-Z0-9]{1,5}$/.test(code)) throw badInput('Code must be 1 to 5 letters or numbers');
+  if (!form.name) throw badInput('Name is required');
+  const body = { ...voucherBody(form, { includeType: true }), voucher_code: code };
+  for (const key of ['start_time', 'end_time', 'usage_quantity']) {
+    if (body[key] == null) throw badInput(`${key.replace('_', ' ')} is required`);
+  }
+  if (body.min_basket_price == null) body.min_basket_price = 0;
+  const data = await shopeePost(fresh, '/api/v2/voucher/add_voucher', body);
+  return { voucherId: String(data.response?.voucher_id ?? '') };
+}
+
+export async function removeShopeeVoucher(store, { voucherId, status }) {
+  const fresh = await ensureFreshToken(store);
+  if (status === 'ongoing') {
+    await shopeePost(fresh, '/api/v2/voucher/end_voucher', { voucher_id: Number(voucherId) });
+    return { ended: true };
+  }
+  if (status === 'upcoming') {
+    await shopeePost(fresh, '/api/v2/voucher/delete_voucher', { voucher_id: Number(voucherId) });
+    return { deleted: true };
+  }
+  throw badInput('An ended voucher cannot be deleted');
+}
+
+/* -------------------------- Orders that used it --------------------------- */
+
+/** True when `needle` appears as a whole value anywhere inside `obj`. */
+export function containsValue(obj, needle, depth = 0) {
+  if (obj == null || depth > 6) return false;
+  const want = String(needle).trim().toUpperCase();
+  if (!want) return false;
+  if (typeof obj !== 'object') return String(obj).trim().toUpperCase() === want;
+  for (const v of Object.values(obj)) {
+    if (containsValue(v, needle, depth + 1)) return true;
+  }
+  return false;
+}
+
+async function storeOrdersInWindow(store, start, end) {
+  const from = start ? new Date(start) : new Date(Date.now() - 30 * 86400_000);
+  const to = new Date(Math.min(end ? new Date(end).getTime() : Date.now(), Date.now()));
+  const { data, error } = await supabaseAdmin
+    .from('orders')
+    .select('platform_order_id, order_status, total_amount, currency, order_created_at')
+    .eq('store_id', store.id)
+    .gte('order_created_at', from.toISOString())
+    .lte('order_created_at', to.toISOString())
+    .order('order_created_at', { ascending: false })
+    .limit(ORDER_SCAN_LIMIT + 1);
+  if (error) throw new Error(`Failed to load orders: ${error.message}`);
+  const rows = data ?? [];
+  return { rows: rows.slice(0, ORDER_SCAN_LIMIT), capped: rows.length > ORDER_SCAN_LIMIT };
+}
+
+function chunk(list, size) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
+}
+
+async function shopeeOrdersWithDiscount(store, orderSns, discountId, deadline) {
+  const matched = new Map();
+  for (const batch of chunk(orderSns, 50)) {
+    if (Date.now() > deadline) break;
+    const data = await shopeeGet(store, '/api/v2/order/get_order_detail', {
+      order_sn_list: batch.join(','),
+      response_optional_fields: 'item_list',
+    });
+    for (const order of data.response?.order_list ?? []) {
+      const items = (order.item_list ?? []).filter(
+        (it) => String(it.promotion_id ?? '') === String(discountId) || String(it.promotion_group_id ?? '') === String(discountId)
+      );
+      if (items.length) {
+        matched.set(
+          String(order.order_sn),
+          items.map((it) => ({ name: it.item_name, variant: it.model_name || null, quantity: num(it.model_quantity_purchased) }))
+        );
+      }
+    }
+  }
+  return matched;
+}
+
+async function shopeeEscrowBatch(store, orderSns) {
+  try {
+    const data = await shopeePost(store, '/api/v2/payment/get_escrow_detail_batch', { order_sn_list: orderSns });
+    const list = data.response?.result_list ?? data.response ?? [];
+    if (Array.isArray(list) && list.length) {
+      return list.map((r) => r.escrow_detail ?? r).filter(Boolean);
+    }
+  } catch (err) {
+    console.warn('[promotion-actions] escrow batch failed, reading one by one', err.message);
+  }
+  return mapLimit(orderSns, 5, async (sn) => {
+    try {
+      const data = await shopeeGet(store, '/api/v2/payment/get_escrow_detail', { order_sn: sn });
+      return data.response ?? null;
+    } catch {
+      return null;
+    }
+  });
+}
+
+async function shopeeOrdersWithVoucher(store, orderSns, code, deadline) {
+  const matched = new Map();
+  for (const batch of chunk(orderSns, 50)) {
+    if (Date.now() > deadline) break;
+    const details = await shopeeEscrowBatch(store, batch);
+    for (const d of details) {
+      if (!d) continue;
+      const sn = String(d.order_sn ?? '');
+      // The voucher code shows up in the order's income breakdown (seller
+      // voucher codes); match the code as a whole value, never a substring.
+      if (sn && containsValue(d.order_income ?? d, code)) matched.set(sn, null);
+    }
+  }
+  return matched;
+}
+
+async function lazadaOrdersWithVoucher(store, orderIds, voucher, deadline) {
+  const { sellerId, country } = await loadLazadaShop(store);
+  const host = COUNTRY_GATEWAYS[country];
+  if (!host) throw new Error(`No Lazada API gateway known for country "${country}"`);
+  const token = await getValidLazadaToken(sellerId);
+  const matched = new Map();
+  for (const batch of chunk(orderIds, 50)) {
+    if (Date.now() > deadline) break;
+    const body = await lazadaGet(host, '/orders/items/get', token, {
+      // Ids go in as written: Lazada order ids can be too long for a JS number.
+      order_ids: `[${batch.filter((x) => /^\d+$/.test(x)).join(',')}]`,
+    });
+    for (const order of body.data ?? []) {
+      const items = order.order_items ?? [];
+      const hit = items.filter(
+        (it) =>
+          (voucher.code && containsValue(it, voucher.code)) ||
+          (voucher.id && [it.voucher_id, it.voucher_seller_id, it.seller_voucher_id].some((x) => String(x ?? '') === voucher.id))
+      );
+      if (hit.length) {
+        matched.set(
+          String(order.order_id),
+          hit.map((it) => ({ name: it.name, variant: it.variation || null, quantity: 1 }))
+        );
+      }
+    }
+  }
+  return matched;
+}
+
+/**
+ * The store's orders (from what we've synced) that used one discount or
+ * voucher. `promo` is { kind, id, code, start, end }.
+ */
+export async function ordersUsingPromotion(store, promo) {
+  const supported =
+    (store.platform === 'shopee' && (promo.kind === 'discount' || (promo.kind === 'voucher' && promo.code))) ||
+    (store.platform === 'lazada' && promo.kind === 'voucher');
+  if (!supported) return { unsupported: true, orders: [], scanned: 0, capped: false };
+
+  const { rows, capped } = await storeOrdersInWindow(store, promo.start, promo.end);
+  if (rows.length === 0) return { orders: [], scanned: 0, capped: false };
+
+  const deadline = Date.now() + ORDER_TIME_BUDGET_MS;
+  const ids = rows.map((r) => String(r.platform_order_id));
+  let matched;
+  if (store.platform === 'shopee') {
+    const fresh = await ensureFreshToken(store);
+    matched =
+      promo.kind === 'discount'
+        ? await shopeeOrdersWithDiscount(fresh, ids, promo.id, deadline)
+        : await shopeeOrdersWithVoucher(fresh, ids, promo.code, deadline);
+  } else {
+    matched = await lazadaOrdersWithVoucher(store, ids, { id: String(promo.id ?? ''), code: promo.code }, deadline);
+  }
+
+  const orders = rows
+    .filter((r) => matched.has(String(r.platform_order_id)))
+    .map((r) => ({
+      orderId: String(r.platform_order_id),
+      status: r.order_status,
+      total: num(r.total_amount),
+      currency: r.currency || 'MYR',
+      createdAt: r.order_created_at,
+      items: matched.get(String(r.platform_order_id)) ?? null,
+    }));
+  return { orders, scanned: rows.length, capped, timedOut: Date.now() > deadline };
+}

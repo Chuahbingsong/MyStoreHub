@@ -1,21 +1,23 @@
 import { useCallback, useEffect, useState } from 'react'
 import { toast } from 'sonner'
-import { AlertTriangle, ChevronDown, ChevronUp, Copy, Loader2, Package, RefreshCw } from 'lucide-react'
+import { AlertTriangle, ChevronDown, ChevronUp, Copy, CopyPlus, Loader2, Package, Pencil, ReceiptText, RefreshCw, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
-import { supabase } from '@/lib/supabase'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 import { useDateTime } from '@/lib/i18n/datetime'
-import { apiUrl, describeRequestError } from '@/lib/apiBase'
+import { describeRequestError } from '@/lib/apiBase'
 import { PLATFORM_DISPLAY, platformLabel } from '@/lib/orderDisplay'
+import { postPromotions } from './promotions/api'
+import { DiscountFormDialog, OrdersDialog, RemoveDialog, VoucherFormDialog } from './promotions/PromotionDialogs'
 
-// Discounts & vouchers — every Shopee, Lazada and TikTok store's promotions in
-// one place. Read LIVE from the platforms on load (nothing stored), and
-// read-only: nothing on this page changes a promotion. See
-// api/_lib/promotions.js for what each platform returns.
+// Discounts page and Vouchers page — one component, two routes (kind =
+// 'discount' | 'voucher'). Lists are read LIVE from Shopee, Lazada and TikTok
+// on load (nothing stored); see api/_lib/promotions.js. Shopee rows can be
+// edited, duplicated and deleted (or ended, when running); every row that the
+// platform can trace offers "Orders" — the synced orders that used it. See
+// api/_lib/promotionActions.js.
 
 const STATUSES = ['ongoing', 'upcoming', 'expired']
-const KINDS = ['all', 'discount', 'voucher']
 // Type labels the dictionaries carry; anything else reads "Promotion".
 const KNOWN_TYPES = new Set([
   'product_discount',
@@ -28,28 +30,6 @@ const KNOWN_TYPES = new Set([
   'tiktok_flashsale',
 ])
 const KNOWN_DETAILS = new Set(['amountOff', 'percentOff', 'coinsBack', 'capped', 'minSpend'])
-
-async function postPromotions(body) {
-  const {
-    data: { session },
-  } = await supabase.auth.getSession()
-  if (!session) {
-    const err = new Error('login')
-    err.loginRequired = true
-    throw err
-  }
-  const res = await fetch(apiUrl('/api/tiktok?action=promotions'), {
-    method: 'POST',
-    headers: {
-      'Content-Type': 'application/json',
-      Authorization: `Bearer ${session.access_token}`,
-    },
-    body: JSON.stringify(body),
-  })
-  const data = await res.json()
-  if (!res.ok || !data.success) throw new Error(data.error || `HTTP ${res.status}`)
-  return data
-}
 
 function PlatformBadge({ platform }) {
   const label = platformLabel(platform)
@@ -127,7 +107,9 @@ function DiscountProducts({ storeId, discountId }) {
   )
 }
 
-function PromoRow({ promo, storeId, platform, nowMs }) {
+function PromoRow({ promo, store, nowMs, onAction }) {
+  const storeId = store.storeId
+  const platform = store.platform
   const { t } = useTranslation()
   const { formatDateTime, formatDuration } = useDateTime()
   const [open, setOpen] = useState(false)
@@ -160,6 +142,10 @@ function PromoRow({ promo, storeId, platform, nowMs }) {
   }
 
   const canExpand = platform === 'shopee' && promo.kind === 'discount'
+  const canWrite = platform === 'shopee'
+  const canOrders =
+    (platform === 'shopee' && (promo.kind === 'discount' || promo.code)) || (platform === 'lazada' && promo.kind === 'voucher')
+  const actionBtn = 'flex items-center gap-1 text-[11px] font-medium'
 
   return (
     <li className="py-2.5">
@@ -204,11 +190,39 @@ function PromoRow({ promo, storeId, platform, nowMs }) {
           {open && <DiscountProducts storeId={storeId} discountId={promo.id} />}
         </>
       )}
+      {(canWrite || canOrders) && (
+        <div className="mt-1.5 flex flex-wrap gap-x-4 gap-y-1">
+          {canOrders && (
+            <button type="button" onClick={() => onAction('orders', promo)} className={cn(actionBtn, 'text-[#2563EB]')}>
+              <ReceiptText className="h-3 w-3" />
+              {t('promotions.actions.orders')}
+            </button>
+          )}
+          {canWrite && promo.status !== 'expired' && (
+            <button type="button" onClick={() => onAction('edit', promo)} className={cn(actionBtn, 'text-[#2563EB]')}>
+              <Pencil className="h-3 w-3" />
+              {t('promotions.actions.edit')}
+            </button>
+          )}
+          {canWrite && (
+            <button type="button" onClick={() => onAction('duplicate', promo)} className={cn(actionBtn, 'text-[#2563EB]')}>
+              <CopyPlus className="h-3 w-3" />
+              {t('promotions.actions.duplicate')}
+            </button>
+          )}
+          {canWrite && promo.status !== 'expired' && (
+            <button type="button" onClick={() => onAction('remove', promo)} className={cn(actionBtn, 'text-red-600')}>
+              <Trash2 className="h-3 w-3" />
+              {promo.status === 'ongoing' ? t('promotions.actions.end') : t('promotions.actions.delete')}
+            </button>
+          )}
+        </div>
+      )}
     </li>
   )
 }
 
-function Section({ title, list, error, store, nowMs }) {
+function Section({ title, list, error, store, nowMs, onAction }) {
   const { t } = useTranslation()
   return (
     <div className="mt-3">
@@ -225,7 +239,7 @@ function Section({ title, list, error, store, nowMs }) {
       ) : (
         <ul className="divide-y divide-[#F3F4F6]">
           {list.map((p) => (
-            <PromoRow key={`${p.kind}-${p.id}`} promo={p} storeId={store.storeId} platform={store.platform} nowMs={nowMs} />
+            <PromoRow key={`${p.kind}-${p.id}`} promo={p} store={store} nowMs={nowMs} onAction={onAction} />
           ))}
         </ul>
       )}
@@ -233,7 +247,7 @@ function Section({ title, list, error, store, nowMs }) {
   )
 }
 
-function StoreCard({ store, kind, nowMs }) {
+function StoreCard({ store, kind, nowMs, onAction }) {
   const { t } = useTranslation()
   return (
     <div className="rounded-xl border border-[#ECECEC] bg-white p-4 shadow-sm">
@@ -242,6 +256,9 @@ function StoreCard({ store, kind, nowMs }) {
         <span className="truncate text-sm font-semibold text-[#1F2937]">{store.shopName}</span>
       </div>
 
+      {store.platform !== 'shopee' && !store.skipped && (
+        <p className="mt-1 text-[11px] text-[#9CA3AF]">{t('promotions.viewOnly')}</p>
+      )}
       {store.skipped === 'bigseller' ? (
         <p className="mt-2 text-[12px] text-[#6B7280]">{t('promotions.bigseller')}</p>
       ) : store.errors?.store ? (
@@ -258,6 +275,7 @@ function StoreCard({ store, kind, nowMs }) {
               error={store.errors?.discounts}
               store={store}
               nowMs={nowMs}
+              onAction={(action, promo) => onAction(action, promo, store)}
             />
           )}
           {kind !== 'discount' && (
@@ -267,6 +285,7 @@ function StoreCard({ store, kind, nowMs }) {
               error={store.errors?.vouchers}
               store={store}
               nowMs={nowMs}
+              onAction={(action, promo) => onAction(action, promo, store)}
             />
           )}
         </>
@@ -275,24 +294,25 @@ function StoreCard({ store, kind, nowMs }) {
   )
 }
 
-export default function Promotions() {
+export default function Promotions({ kind = 'discount' }) {
   const { t } = useTranslation()
   const { formatTimeOfDay } = useDateTime()
 
   const [status, setStatus] = useState('ongoing')
-  const [kind, setKind] = useState('all')
   // One cached result per status tab, so switching tabs back is instant.
   const [byStatus, setByStatus] = useState({})
   const [loading, setLoading] = useState(false)
   const [loadError, setLoadError] = useState(null)
   const [nowMs, setNowMs] = useState(() => Date.now())
+  // Which dialog is open: { action, promo, store, mode? }
+  const [dialog, setDialog] = useState(null)
 
   const load = useCallback(
     async (which, isCancelled = () => false) => {
       setLoading(true)
       setLoadError(null)
       try {
-        const data = await postPromotions({ status: which })
+        const data = await postPromotions({ status: which, kind })
         if (isCancelled()) return
         setByStatus((prev) => ({ ...prev, [which]: { stores: data.stores ?? [], fetchedAt: data.fetchedAt } }))
         setNowMs(Date.now())
@@ -304,7 +324,7 @@ export default function Promotions() {
         if (!isCancelled()) setLoading(false)
       }
     },
-    [t]
+    [t, kind]
   )
 
   useEffect(() => {
@@ -324,20 +344,27 @@ export default function Promotions() {
     return () => clearInterval(id)
   }, [])
 
+  const onAction = (action, promo, store) => {
+    setDialog({ action, promo, store, mode: action === 'duplicate' ? 'duplicate' : 'edit' })
+  }
+  const closeDialog = () => setDialog(null)
+  // After a change, drop every cached tab: an edit can move a promotion
+  // between Upcoming, Ongoing and Ended.
+  const afterChange = () => {
+    setDialog(null)
+    setByStatus({})
+  }
+
   const current = byStatus[status]
   const stores = current?.stores ?? []
-  const shown = stores.filter((s) => {
-    if (s.skipped || s.errors?.store) return true
-    const hasErrors = (kind !== 'voucher' && s.errors?.discounts) || (kind !== 'discount' && s.errors?.vouchers)
-    const count = (kind !== 'voucher' ? s.discounts.length : 0) + (kind !== 'discount' ? s.vouchers.length : 0)
-    return hasErrors || count > 0
-  })
+  const title = kind === 'voucher' ? t('promotions.vouchersTitle') : t('promotions.discountsTitle')
+  const formTarget = dialog && (dialog.action === 'edit' || dialog.action === 'duplicate') ? dialog : null
 
   return (
     <div className="pb-24">
       <header className="flex items-center justify-between border-b border-[#E8E6E1] px-4 py-3">
         <div>
-          <h1 className="text-xl font-bold text-[#1F2937]">{t('promotions.title')}</h1>
+          <h1 className="text-xl font-bold text-[#1F2937]">{title}</h1>
           <p className="text-[11px] text-[#6B7280]">
             {current?.fetchedAt
               ? t('promotions.liveAt', { time: formatTimeOfDay(current.fetchedAt) })
@@ -367,22 +394,6 @@ export default function Promotions() {
             </button>
           ))}
         </div>
-        <div className="mt-2 flex gap-2">
-          {KINDS.map((k) => (
-            <button
-              key={k}
-              type="button"
-              onClick={() => setKind(k)}
-              aria-pressed={kind === k}
-              className={cn(
-                'rounded-full border px-3 py-1 text-xs font-medium',
-                kind === k ? 'border-[#2563EB] bg-[#2563EB] text-white' : 'border-[#E5E7EB] bg-white text-[#6B7280]'
-              )}
-            >
-              {t(`promotions.kinds.${k}`)}
-            </button>
-          ))}
-        </div>
       </div>
 
       {loading && !current ? (
@@ -401,14 +412,22 @@ export default function Promotions() {
           {loadError && (
             <div className="rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-[12px] text-red-700">{loadError}</div>
           )}
-          {shown.length === 0 ? (
-            <div className="py-12 text-center text-sm text-[#6B7280]">{t('promotions.nothingAtAll')}</div>
-          ) : (
-            shown.map((s) => <StoreCard key={s.storeId} store={s} kind={kind} nowMs={nowMs} />)
-          )}
+          {/* Every store shows, empty or not, so a store with nothing running
+              reads as "None" rather than looking like it was never checked. */}
+          {stores.map((s) => (
+            <StoreCard key={s.storeId} store={s} kind={kind} nowMs={nowMs} onAction={onAction} />
+          ))}
           <p className="pb-2 text-center text-[11px] text-[#9CA3AF]">{t('promotions.capNote')}</p>
         </div>
       )}
+
+      {kind === 'discount' ? (
+        <DiscountFormDialog target={formTarget} onClose={closeDialog} onSaved={afterChange} />
+      ) : (
+        <VoucherFormDialog target={formTarget} onClose={closeDialog} onSaved={afterChange} />
+      )}
+      <RemoveDialog key={dialog?.action === 'remove' ? `${dialog.store.storeId}:${dialog.promo.id}` : 'none'} target={dialog?.action === 'remove' ? dialog : null} onClose={closeDialog} onDone={afterChange} />
+      <OrdersDialog target={dialog?.action === 'orders' ? dialog : null} onClose={closeDialog} />
     </div>
   )
 }
