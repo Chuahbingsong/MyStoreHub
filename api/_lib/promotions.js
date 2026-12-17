@@ -1,4 +1,5 @@
 import { supabaseAdmin } from './supabaseAdmin.js';
+import { shopeeAddOns, shopeeBundles } from './promotionDeals.js';
 import { SHOPEE_PARTNER_ID, SHOPEE_API_BASE, generateSign as shopeeSign } from './shopee.js';
 import { ensureFreshToken } from './shopeeSync.js';
 import { LAZADA_APP_KEY, generateSign as lazadaSign, getValidLazadaToken } from './lazada.js';
@@ -292,11 +293,14 @@ function wanted(kind, which, run) {
 
 async function loadShopee(store, status, deadline, kind) {
   const fresh = await ensureFreshToken(store);
-  const [discounts, vouchers] = await Promise.allSettled([
+  // Add-on and bundle deals sit on the Discounts page, next to discounts.
+  const [discounts, vouchers, addons, bundles] = await Promise.allSettled([
     wanted(kind, 'discount', () => shopeeDiscounts(fresh, status, deadline)),
     wanted(kind, 'voucher', () => shopeeVouchers(fresh, status, deadline)),
+    wanted(kind, 'discount', () => shopeeAddOns(fresh, status, deadline)),
+    wanted(kind, 'discount', () => shopeeBundles(fresh, status, deadline)),
   ]);
-  return settle(discounts, vouchers);
+  return settle(discounts, vouchers, addons, bundles);
 }
 
 /* --------------------------------- Lazada --------------------------------- */
@@ -617,13 +621,25 @@ async function loadTikTok(store, status, deadline, kind) {
 
 /* --------------------------------- shared --------------------------------- */
 
-function settle(discountsResult, vouchersResult) {
+// Each list loads on its own, so one refused API shows as that section's
+// error and never hides the others. Add-on and bundle deals are Shopee only.
+function settle(discountsResult, vouchersResult, addonsResult, bundlesResult) {
   const errors = {};
-  const discounts = discountsResult.status === 'fulfilled' ? discountsResult.value : [];
-  const vouchers = vouchersResult.status === 'fulfilled' ? vouchersResult.value : [];
-  if (discountsResult.status === 'rejected') errors.discounts = shortError(discountsResult.reason);
-  if (vouchersResult.status === 'rejected') errors.vouchers = shortError(vouchersResult.reason);
-  return { discounts, vouchers, errors };
+  const pick = (name, result) => {
+    if (!result) return [];
+    if (result.status === 'rejected') {
+      errors[name] = shortError(result.reason);
+      return [];
+    }
+    return result.value;
+  };
+  return {
+    discounts: pick('discounts', discountsResult),
+    vouchers: pick('vouchers', vouchersResult),
+    addons: pick('addons', addonsResult),
+    bundles: pick('bundles', bundlesResult),
+    errors,
+  };
 }
 
 const LOADERS = { shopee: loadShopee, lazada: loadLazada, tiktok: loadTikTok };
@@ -655,7 +671,7 @@ export async function loadPromotions(userId, status, kind = 'all') {
       const base = { storeId: store.id, shopName: store.shop_name, platform: store.platform };
       // BigSeller-fed TikTok stores have no TikTok tokens of their own.
       if (store.platform === 'tiktok' && store.ingest_source === 'bigseller') {
-        return { ...base, discounts: [], vouchers: [], errors: {}, skipped: 'bigseller' };
+        return { ...base, discounts: [], vouchers: [], addons: [], bundles: [], errors: {}, skipped: 'bigseller' };
       }
       try {
         const r = await LOADERS[store.platform](store, status, deadline, kind);
@@ -664,11 +680,13 @@ export async function loadPromotions(userId, status, kind = 'all') {
           ...base,
           discounts: sortByDates(r.discounts.filter(keep), status).slice(0, MAX_ITEMS_PER_KIND),
           vouchers: sortByDates(r.vouchers.filter(keep), status).slice(0, MAX_ITEMS_PER_KIND),
+          addons: sortByDates(r.addons.filter(keep), status).slice(0, MAX_ITEMS_PER_KIND),
+          bundles: sortByDates(r.bundles.filter(keep), status).slice(0, MAX_ITEMS_PER_KIND),
           errors: r.errors,
         };
       } catch (err) {
         console.error('[promotions] store failed', store.id, store.platform, err);
-        return { ...base, discounts: [], vouchers: [], errors: { store: shortError(err) } };
+        return { ...base, discounts: [], vouchers: [], addons: [], bundles: [], errors: { store: shortError(err) } };
       }
     })
   );

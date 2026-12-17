@@ -80,3 +80,74 @@ test('paging stops when a page repeats and keeps each coupon once', async (t) =>
   assert.match(urls[1], /page_token=p2/);
   assert.match(urls[0], /page_size=50/);
 });
+
+/* ------------------------- Shopee bundle deal rules ------------------------ */
+
+const { toBundleRule } = await import('./promotionActions.js');
+const { bundleRuleDetail, bundleRuleForm } = await import('./promotionDeals.js');
+
+test('bundle tiers become Shopee rule fields, extra tiers in additional_tiers', () => {
+  assert.deepEqual(
+    toBundleRule({ ruleKind: 'percent', tiers: [{ minAmount: '2', value: '10' }, { minAmount: '3', value: '15' }] }),
+    { rule_type: 2, min_amount: 2, discount_percentage: 10, additional_tiers: [{ min_amount: 3, discount_percentage: 15 }] }
+  );
+  assert.deepEqual(toBundleRule({ ruleKind: 'fixPrice', tiers: [{ minAmount: 2, value: 19.9 }] }), {
+    rule_type: 1,
+    min_amount: 2,
+    fix_price: 19.9,
+    additional_tiers: [],
+  });
+});
+
+test('bad bundle tiers are refused before anything is sent', () => {
+  assert.throws(() => toBundleRule({ ruleKind: 'amount', tiers: [{ minAmount: 1, value: 5 }] }), /at least 2/);
+  assert.throws(() => toBundleRule({ ruleKind: 'percent', tiers: [{ minAmount: 2, value: 100 }] }), /below 100/);
+  assert.throws(
+    () => toBundleRule({ ruleKind: 'amount', tiers: [{ minAmount: 3, value: 5 }, { minAmount: 3, value: 8 }] }),
+    /more items/
+  );
+  assert.throws(() => toBundleRule({ ruleKind: 'nope', tiers: [] }), /how the bundle/);
+});
+
+test('a bundle rule reads back the same for the list and the form', () => {
+  const rule = { rule_type: 3, min_amount: 2, discount_value: 5, additional_tiers: [{ min_amount: 4, discount_value: 12 }] };
+  assert.deepEqual(bundleRuleDetail(rule).map((d) => [d.key, d.count]), [['bundleAmount', 2], ['bundleAmount', 4]]);
+  assert.deepEqual(bundleRuleForm(rule), { ruleKind: 'amount', tiers: [{ minAmount: 2, value: 5 }, { minAmount: 4, value: 12 }] });
+  assert.deepEqual(toBundleRule(bundleRuleForm(rule)), { ...rule, additional_tiers: [{ min_amount: 4, discount_value: 12 }] });
+});
+
+test('bundle and add-on lists map to rows, with the right list filters', async (t) => {
+  process.env.SHOPEE_PARTNER_KEY ||= 'test-key';
+  const { shopeeBundles, shopeeAddOns } = await import('./promotionDeals.js');
+  const seen = [];
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const u = new URL(String(url));
+    seen.push(u.pathname + '?' + [...u.searchParams].filter(([k]) => /status|page/.test(k)).map(([k, v]) => `${k}=${v}`).join('&'));
+    if (u.pathname.endsWith('get_bundle_deal_list')) {
+      return new Response(
+        JSON.stringify({
+          response: {
+            more: false,
+            bundle_deal_list: [
+              { bundle_deal_id: 7, name: 'Buy 2', start_time: 1765000000, end_time: 1999999999, bundle_deal_rule: { rule_type: 1, min_amount: 2, fix_price: 30 } },
+            ],
+          },
+        })
+      );
+    }
+    return new Response(
+      JSON.stringify({
+        response: { more: false, add_on_deal_list: [{ add_on_deal_id: 9, add_on_deal_name: 'Gift', promotion_type: 1, start_time: 1765000000, end_time: 1999999999 }] },
+      })
+    );
+  });
+  const store = { access_token: 'a', shop_id: 1 };
+  const bundles = await shopeeBundles(store, 'ongoing', Date.now() + 5000);
+  const addons = await shopeeAddOns(store, 'ongoing', Date.now() + 5000);
+  assert.equal(bundles[0].kind, 'bundle');
+  assert.equal(bundles[0].status, 'ongoing');
+  assert.deepEqual(bundles[0].detail, [{ key: 'bundleFixed', count: 2, value: '30' }]);
+  assert.equal(addons[0].typeLabel, 'gift_with_min_spend');
+  assert.match(seen[0], /time_status=2/);
+  assert.match(seen[1], /promotion_status=ongoing/);
+});
