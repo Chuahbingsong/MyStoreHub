@@ -165,6 +165,8 @@ export default {
       discountsDescription: 'Every store\'s discounts, add-on deals and bundle deals: edit, copy or delete, and see the orders that used each one',
       vouchersLabel: 'Vouchers',
       vouchersDescription: 'Every store\'s vouchers: edit, copy or delete, and see the orders that used each one',
+      boostLabel: 'Boost',
+      boostDescription: 'Shopee product boosts: auto re-boost your products every 4 hours',
     },
     connectedStores: {
       title: 'Connected Stores',
