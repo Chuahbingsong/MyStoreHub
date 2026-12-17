@@ -142,6 +142,8 @@ export default {
       discountsDescription: '所有店铺的折扣、加购优惠和组合优惠：编辑、复制或删除，并查看使用过的订单',
       vouchersLabel: '优惠券',
       vouchersDescription: '所有店铺的优惠券：编辑、复制或删除，并查看使用过的订单',
+      boostLabel: '推广',
+      boostDescription: 'Shopee 商品推广：每 4 小时自动重新推广你的商品',
     },
     connectedStores: {
       title: '已连接店铺',

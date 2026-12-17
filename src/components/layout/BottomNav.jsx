@@ -1,5 +1,5 @@
 import { Link, useLocation } from 'react-router-dom'
-import { LayoutDashboard, ShoppingBag, Package, Zap, Menu } from 'lucide-react'
+import { LayoutDashboard, ShoppingBag, Package, Menu } from 'lucide-react'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 
 // `key` (not the translated label) drives the orders-badge check below, so
@@ -8,7 +8,6 @@ const TABS = [
   { key: 'dashboard', labelKey: 'nav.dashboard', icon: LayoutDashboard, path: '/dashboard' },
   { key: 'orders', labelKey: 'nav.orders', icon: ShoppingBag, path: '/orders' },
   { key: 'products', labelKey: 'nav.products', icon: Package, path: '/products' },
-  { key: 'boost', labelKey: 'nav.boost', icon: Zap, path: '/boost' },
   { key: 'more', labelKey: 'nav.more', icon: Menu, path: '/settings' },
 ]
 
