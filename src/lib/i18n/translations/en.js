@@ -1231,8 +1231,8 @@ export default {
       scanned_other: 'Checked {{count}} synced orders from this promotion\'s dates.',
       scannedCapped_one: 'Checked the latest {{count}} synced order from these dates.',
       scannedCapped_other: 'Checked the latest {{count}} synced orders from these dates, so older ones may be missing.',
-      byProduct_one: '{{count}} matched by product: Shopee listed it under the same kind of promotion with another id.',
-      byProduct_other: '{{count}} matched by product: Shopee listed them under the same kind of promotion with another id.',
+      byProduct_one: '{{count}} matched by this promotion\'s products, since Shopee orders don\'t name the promotion itself.',
+      byProduct_other: '{{count}} matched by this promotion\'s products, since Shopee orders don\'t name the promotion itself.',
       seen_one: 'Shopee returned {{count}} order. Promotions on its items: {{types}}.',
       seen_other: 'Shopee returned {{count}} orders. Promotions on their items: {{types}}.',
       promoTypes: {

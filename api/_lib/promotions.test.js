@@ -180,3 +180,14 @@ test('matchOrderItems matches by id first, then by product of the same kind', as
   const seen = summariseTally({ ordersRead: 2, itemsRead: 3, types: { none: 1, flash_sale: 2 }, ids: { 'flash_sale:5': 2 } });
   assert.deepEqual(seen.ids, [{ type: 'flash_sale', promotionId: '5', count: 2 }]);
 });
+
+test('matchOrderItems reads market-suffixed promotion types from live orders', async () => {
+  const { matchOrderItems, basePromotionType } = await import('./promotionActions.js');
+  assert.equal(basePromotionType('product_promotion_MY'), 'product_promotion');
+  assert.equal(basePromotionType('add_on_deal_sub'), 'add_on_deal_sub');
+  const hit = matchOrderItems(
+    { item_list: [{ item_id: 9, promotion_type: 'product_promotion_MY', promotion_id: 515129418788994 }] },
+    { id: '495574495604908', kind: 'discount', productIds: new Set(['9']) }
+  );
+  assert.equal(hit.by, 'product');
+});
