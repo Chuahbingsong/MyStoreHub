@@ -11,6 +11,7 @@ import {
   Pencil,
   RefreshCw,
   ShoppingBag,
+  TicketPercent,
   Truck,
   X,
 } from 'lucide-react'
@@ -631,6 +632,26 @@ export default function Settings() {
             </span>
             <span className="block text-xs text-[#6B7280]">
               {t('settings.shipping.description')}
+            </span>
+          </span>
+          <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+        </button>
+      </section>
+
+      <section className="px-4 py-3">
+        <h2 className="mb-2 font-semibold text-[#1F2937]">{t('settings.promotions.title')}</h2>
+        <button
+          type="button"
+          onClick={() => navigate('/promotions')}
+          className="flex w-full items-center gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 text-left shadow-sm transition-colors hover:bg-[#FAFAF9]"
+        >
+          <TicketPercent className="h-5 w-5 shrink-0 text-[#6B7280]" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-[#1F2937]">
+              {t('settings.promotions.label')}
+            </span>
+            <span className="block text-xs text-[#6B7280]">
+              {t('settings.promotions.description')}
             </span>
           </span>
           <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
