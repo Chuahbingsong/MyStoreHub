@@ -532,6 +532,9 @@ function buyerdeskChatUrl(order) {
     buyer_id: order.buyerUserId ?? '',
     buyer_name: order.buyer ?? '',
   })
+  // Lets Buyerdesk look up the Shopee buyer ID when this order has none
+  // (orders synced before buyer_user_id was stored).
+  if (order.platform_order_id) q.set('order_sn', String(order.platform_order_id))
   return `${base}/c?${q.toString()}`
 }
 
