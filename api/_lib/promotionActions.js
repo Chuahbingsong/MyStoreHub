@@ -3,8 +3,8 @@ import { SHOPEE_PARTNER_ID, SHOPEE_API_BASE, generateSign as shopeeSign } from '
 import { ensureFreshToken } from './shopeeSync.js';
 import { getValidLazadaToken } from './lazada.js';
 import { COUNTRY_GATEWAYS, loadShopCredentials as loadLazadaShop } from './lazadaSync.js';
-import { shopeeGet, lazadaGet, mapLimit, nowUnix, num, toIso } from './promotions.js';
-import { BUNDLE_RULE_TYPE } from './promotionDeals.js';
+import { shopeeGet, shopeeDiscountItems, lazadaGet, mapLimit, nowUnix, num, toIso } from './promotions.js';
+import { BUNDLE_RULE_TYPE, dealDetail } from './promotionDeals.js';
 
 // Writes and lookups for the Discounts and Vouchers pages.
 //
@@ -459,8 +459,86 @@ function chunk(list, size) {
   return out;
 }
 
-async function shopeeOrdersWithDiscount(store, orderSns, discountId, deadline) {
+// Which Shopee promotion_type values belong to each kind of promotion.
+const KIND_TYPES = {
+  discount: (type) => type === 'product_promotion',
+  addon: (type) => type.startsWith('add_on_deal'),
+  bundle: (type) => type === 'bundle_deal',
+};
+
+/**
+ * Which items of one Shopee order came from this promotion, and how we knew.
+ *   - 'id':      Shopee named this promotion on the item (promotion_id,
+ *                promotion_group_id or add_on_deal_id).
+ *   - 'product': Shopee gave the item the same kind of promotion but a
+ *                different id, and the item is one of this promotion's
+ *                products. Seen on live shops, where the ids on orders don't
+ *                always line up with the ids the promotion APIs list.
+ */
+export function matchOrderItems(order, { id, kind, productIds }) {
+  const byId = [];
+  const byProduct = [];
+  const fits = KIND_TYPES[kind] ?? (() => false);
+  for (const it of order.item_list ?? []) {
+    const ids = [it.promotion_id, it.promotion_group_id, it.add_on_deal_id];
+    if (ids.some((x) => x != null && String(x) === String(id))) {
+      byId.push(it);
+    } else if (fits(String(it.promotion_type ?? '')) && productIds?.has(String(it.item_id))) {
+      byProduct.push(it);
+    }
+  }
+  if (byId.length) return { items: byId, by: 'id' };
+  if (byProduct.length) return { items: byProduct, by: 'product' };
+  return null;
+}
+
+// What Shopee put on the items we read, so a zero result can be checked.
+function newTally() {
+  return { ordersRead: 0, itemsRead: 0, types: {}, ids: {} };
+}
+
+function tallyOrder(tally, order) {
+  tally.ordersRead += 1;
+  for (const it of order.item_list ?? []) {
+    tally.itemsRead += 1;
+    const type = it.promotion_type ? String(it.promotion_type) : 'none';
+    tally.types[type] = (tally.types[type] ?? 0) + 1;
+    if (type !== 'none') {
+      const key = `${type}:${it.promotion_id ?? ''}`;
+      tally.ids[key] = (tally.ids[key] ?? 0) + 1;
+    }
+  }
+}
+
+export function summariseTally(tally) {
+  const ids = Object.entries(tally.ids)
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, 10)
+    .map(([key, count]) => {
+      const [type, promotionId] = key.split(':');
+      return { type, promotionId, count };
+    });
+  return { ordersRead: tally.ordersRead, itemsRead: tally.itemsRead, types: tally.types, ids };
+}
+
+// The products in a discount or deal, for the 'product' match above.
+async function promotionProductIds(store, kind, id) {
+  try {
+    if (kind === 'discount') {
+      return new Set((await shopeeDiscountItems(store, id)).map((i) => String(i.itemId)));
+    }
+    const d = await dealDetail(store, kind, id);
+    return new Set([...(d.items ?? []), ...(d.mainItems ?? []), ...(d.subItems ?? [])].map((i) => String(i.itemId)));
+  } catch (err) {
+    console.warn('[promotion-actions] could not read the promotion\'s products', kind, id, err.message);
+    return new Set();
+  }
+}
+
+async function shopeeOrdersWithDiscount(store, orderSns, promo, deadline) {
   const matched = new Map();
+  const tally = newTally();
+  const productIds = await promotionProductIds(store, promo.kind, promo.id);
   for (const batch of chunk(orderSns, 50)) {
     if (Date.now() > deadline) break;
     const data = await shopeeGet(store, '/api/v2/order/get_order_detail', {
@@ -468,20 +546,17 @@ async function shopeeOrdersWithDiscount(store, orderSns, discountId, deadline) {
       response_optional_fields: 'item_list',
     });
     for (const order of data.response?.order_list ?? []) {
-      // Discounts and bundle deals tag the item with promotion_id; add-on
-      // deals also carry add_on_deal_id on both the main and add-on items.
-      const items = (order.item_list ?? []).filter((it) =>
-        [it.promotion_id, it.promotion_group_id, it.add_on_deal_id].some((x) => x != null && String(x) === String(discountId))
-      );
-      if (items.length) {
-        matched.set(
-          String(order.order_sn),
-          items.map((it) => ({ name: it.item_name, variant: it.model_name || null, quantity: num(it.model_quantity_purchased) }))
-        );
+      tallyOrder(tally, order);
+      const hit = matchOrderItems(order, { id: promo.id, kind: promo.kind, productIds });
+      if (hit) {
+        matched.set(String(order.order_sn), {
+          by: hit.by,
+          items: hit.items.map((it) => ({ name: it.item_name, variant: it.model_name || null, quantity: num(it.model_quantity_purchased) })),
+        });
       }
     }
   }
-  return matched;
+  return { matched, seen: summariseTally(tally) };
 }
 
 async function shopeeEscrowBatch(store, orderSns) {
@@ -514,7 +589,7 @@ async function shopeeOrdersWithVoucher(store, orderSns, code, deadline) {
       const sn = String(d.order_sn ?? '');
       // The voucher code shows up in the order's income breakdown (seller
       // voucher codes); match the code as a whole value, never a substring.
-      if (sn && containsValue(d.order_income ?? d, code)) matched.set(sn, null);
+      if (sn && containsValue(d.order_income ?? d, code)) matched.set(sn, { by: 'id', items: null });
     }
   }
   return matched;
@@ -540,10 +615,10 @@ async function lazadaOrdersWithVoucher(store, orderIds, voucher, deadline) {
           (voucher.id && [it.voucher_id, it.voucher_seller_id, it.seller_voucher_id].some((x) => String(x ?? '') === voucher.id))
       );
       if (hit.length) {
-        matched.set(
-          String(order.order_id),
-          hit.map((it) => ({ name: it.name, variant: it.variation || null, quantity: 1 }))
-        );
+        matched.set(String(order.order_id), {
+          by: 'id',
+          items: hit.map((it) => ({ name: it.name, variant: it.variation || null, quantity: 1 })),
+        });
       }
     }
   }
@@ -567,12 +642,14 @@ export async function ordersUsingPromotion(store, promo) {
   const deadline = Date.now() + ORDER_TIME_BUDGET_MS;
   const ids = rows.map((r) => String(r.platform_order_id));
   let matched;
+  let seen = null;
   if (store.platform === 'shopee') {
     const fresh = await ensureFreshToken(store);
-    matched =
-      promo.kind !== 'voucher'
-        ? await shopeeOrdersWithDiscount(fresh, ids, promo.id, deadline)
-        : await shopeeOrdersWithVoucher(fresh, ids, promo.code, deadline);
+    if (promo.kind !== 'voucher') {
+      ({ matched, seen } = await shopeeOrdersWithDiscount(fresh, ids, promo, deadline));
+    } else {
+      matched = await shopeeOrdersWithVoucher(fresh, ids, promo.code, deadline);
+    }
   } else {
     matched = await lazadaOrdersWithVoucher(store, ids, { id: String(promo.id ?? ''), code: promo.code }, deadline);
   }
@@ -585,7 +662,8 @@ export async function ordersUsingPromotion(store, promo) {
       total: num(r.total_amount),
       currency: r.currency || 'MYR',
       createdAt: r.order_created_at,
-      items: matched.get(String(r.platform_order_id)) ?? null,
+      items: matched.get(String(r.platform_order_id))?.items ?? null,
+      matchedBy: matched.get(String(r.platform_order_id))?.by ?? 'id',
     }));
-  return { orders, scanned: rows.length, capped, timedOut: Date.now() > deadline };
+  return { orders, scanned: rows.length, capped, timedOut: Date.now() > deadline, seen };
 }

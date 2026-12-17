@@ -529,6 +529,24 @@ export function OrdersDialog({ target, onClose }) {
                 ? t('promotions.orders.scannedCapped', { count: state.data.scanned })
                 : t('promotions.orders.scanned', { count: state.data.scanned })}
             </p>
+            {state.data.orders.some((o) => o.matchedBy === 'product') && (
+              <p className="mt-1 text-[11px] text-[#9CA3AF]">
+                {t('promotions.orders.byProduct', {
+                  count: state.data.orders.filter((o) => o.matchedBy === 'product').length,
+                })}
+              </p>
+            )}
+            {state.data.orders.length === 0 && state.data.seen?.ordersRead > 0 && (
+              <p className="mt-1 text-[11px] text-[#9CA3AF]">
+                {t('promotions.orders.seen', {
+                  count: state.data.seen.ordersRead,
+                  types: Object.entries(state.data.seen.types ?? {})
+                    .sort((a, b) => b[1] - a[1])
+                    .map(([type, n]) => `${t(`promotions.orders.promoTypes.${type}`, { defaultValue: type })} ${n}`)
+                    .join(', '),
+                })}
+              </p>
+            )}
             <ul className="mt-2 divide-y divide-[#F3F4F6]">
               {state.data.orders.map((o) => (
                 <li key={o.orderId} className="py-2">
