@@ -2,6 +2,7 @@ import { supabaseAdmin } from '../_lib/supabaseAdmin.js';
 import { syncStoreOrders, syncStoreProducts, logSyncStart, logSyncComplete } from '../_lib/shopeeSync.js';
 import { autoPackStore } from '../_lib/autoPack.js';
 import { autoBoostStore } from '../_lib/autoBoost.js';
+import { pickDueStores, BOOST_RETRY_MS } from '../_lib/boostDue.js';
 import { syncStoreFlashSales } from '../_lib/flashSaleSync.js';
 import { autoRenewStore } from '../_lib/flashAutoRenew.js';
 import { notifyStore } from '../_lib/pushNotify.js';
@@ -68,6 +69,13 @@ async function handler(req, res) {
   if (!auth.ok) {
     console.warn('[cron/sync-all] unauthorized cron request');
     return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  // Fast boost-only mode (?mode=boost), meant for a short-interval cron.
+  // Calls Shopee only for stores whose boost slot has ended, so a slot that
+  // ends between two full syncs is refilled within a minute or two.
+  if (req.query?.mode === 'boost') {
+    return boostOnly(res);
   }
 
   const startedAt = Date.now();
@@ -565,4 +573,81 @@ async function handler(req, res) {
     elapsed_ms: elapsedMs,
     errors,
   });
+}
+
+async function boostOnly(res) {
+  const startedAt = Date.now();
+  const now = startedAt;
+
+  const { data: stores, error: storesError } = await supabaseAdmin
+    .from('stores')
+    .select('id')
+    .eq('platform', 'shopee')
+    .eq('is_active', true)
+    .eq('auto_boost_enabled', true);
+  if (storesError) {
+    console.error('[cron/sync-all:boost] failed to load stores', storesError);
+    return res.status(500).json({ success: false, error: 'Failed to load stores' });
+  }
+  if (!stores || stores.length === 0) {
+    return res.status(200).json({ success: true, mode: 'boost', due: 0, boosted: 0 });
+  }
+
+  const storeIds = stores.map((s) => s.id);
+  const [slotsRes, rotationRes, attemptsRes] = await Promise.all([
+    supabaseAdmin
+      .from('boost_slots')
+      .select('store_id, product_id, reboostable_at, externally_controlled')
+      .in('store_id', storeIds),
+    supabaseAdmin.from('boost_rotation').select('store_id, product_id').in('store_id', storeIds),
+    supabaseAdmin
+      .from('sync_logs')
+      .select('store_id, synced_at')
+      .eq('sync_type', 'auto_boost')
+      .in('store_id', storeIds)
+      .gte('synced_at', new Date(now - BOOST_RETRY_MS).toISOString()),
+  ]);
+  const queryError = slotsRes.error || rotationRes.error || attemptsRes.error;
+  if (queryError) {
+    console.error('[cron/sync-all:boost] failed to load boost state', queryError);
+    return res.status(500).json({ success: false, error: 'Failed to load boost state' });
+  }
+
+  const dueIds = pickDueStores({
+    stores,
+    slots: slotsRes.data,
+    rotation: rotationRes.data,
+    recentAttempts: attemptsRes.data,
+    now,
+  });
+  if (dueIds.length === 0) {
+    return res.status(200).json({ success: true, mode: 'boost', due: 0, boosted: 0 });
+  }
+
+  // Full rows (tokens etc.) only for the stores that need a boost.
+  const { data: dueStores, error: dueError } = await supabaseAdmin
+    .from('stores')
+    .select('*')
+    .in('id', dueIds);
+  if (dueError) {
+    console.error('[cron/sync-all:boost] failed to load due stores', dueError);
+    return res.status(500).json({ success: false, error: 'Failed to load stores' });
+  }
+
+  const deadline = startedAt + TIME_BUDGET_MS;
+  const outcomes = await Promise.allSettled(
+    (dueStores ?? []).map((store) => autoBoostStore(store, { deadline }))
+  );
+  let boosted = 0;
+  const errors = [];
+  outcomes.forEach((o, i) => {
+    if (o.status === 'fulfilled') boosted += o.value?.boosted ?? 0;
+    else {
+      console.error('[cron/sync-all:boost] auto-boost failed for store', dueStores[i].id, o.reason);
+      errors.push({ storeId: dueStores[i].id, type: 'auto_boost', error: o.reason?.message ?? String(o.reason) });
+    }
+  });
+
+  console.log(`[cron/sync-all:boost] due: ${dueIds.length}, boosted: ${boosted}, errors: ${errors.length}`);
+  return res.status(200).json({ success: true, mode: 'boost', due: dueIds.length, boosted, errors });
 }
