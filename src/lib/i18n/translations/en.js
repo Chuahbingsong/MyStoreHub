@@ -786,6 +786,7 @@ export default {
     catchingUpHint: 'This store has more orders than fit in one sync — keep syncing to catch up.',
     printAll: 'Print All AWB',
     printAllCount: 'Print All AWB ({{count}})',
+    loadingOlder: 'Loading older orders…',
     truncated:
       'Showing the {{count}} most recent orders only — older ones are not loaded, so counts and search below exclude them.',
     // Placeholders for empty Shopee fields; real values render untouched.
