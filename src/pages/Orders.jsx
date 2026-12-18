@@ -24,6 +24,8 @@ import { QtyMark } from '@/components/MultiQty'
 import { useQtyLabels } from '@/hooks/useQtyLabels'
 import { supabase } from '@/lib/supabase'
 import { selectAllPaged } from '@/lib/supabaseSelect'
+import { fetchOrderRows } from '@/lib/ordersFetch'
+import { queryClient as appQueryClient } from '@/lib/queryClient'
 import { cn } from '@/lib/utils'
 import {
   isMultiQty,
@@ -1379,54 +1381,87 @@ function OrderCard({
 const ORDERS_QUERY_KEY = ['orders', 'list']
 
 // The query function React Query calls to (re)populate ORDERS_QUERY_KEY.
-// Same selectAllPaged logic and query shape fetchOrders always used — this
-// is only a change in WHEN it runs (React Query's cache-then-refresh
-// lifecycle instead of a mount-only useEffect), not what it fetches.
-// Module-level and side-effect-free: it returns everything the component
-// needs (including hasShopeeStore, previously a ref side effect) rather than
-// calling any setState itself.
+// Module-level: it returns everything the component needs (including
+// hasShopeeStore). Its one side effect is showing the recent half early on a
+// first load, through setQueryData on this same key.
 async function fetchOrdersQuery() {
   // Stores first: hidden stores (stores.orders_hidden) are excluded IN the
   // orders query, so every tab, tab count, search result and bulk selection
   // below is built from visible orders only — and a hidden store's backlog
   // can't eat into ORDERS_CEILING. See src/lib/storeVisibility.js.
-  const storesRes = await supabase
-    .from('stores')
-    .select('id, shop_id, shop_name, platform, orders_hidden, ingest_source')
+  const [storesRes, sessionRes] = await Promise.all([
+    supabase
+      .from('stores')
+      .select('id, shop_id, shop_name, platform, orders_hidden, ingest_source'),
+    supabase.auth.getSession(),
+  ])
   const hiddenIds = hiddenStoreIds(storesRes.data)
+  const userId = sessionRes?.data?.session?.user?.id ?? null
 
-  const ordersRes = await selectAllPaged(
-    'orders.list',
-    (from, to) =>
-      excludeHiddenStores(
-        supabase.from('orders').select('*, order_items(*)'),
-        hiddenIds
+  const base = (columns, options) =>
+    excludeHiddenStores(supabase.from('orders').select(columns, options), hiddenIds)
+  // Older-than-cutoff orders, plus any with no order date (they used to load
+  // with everything else, so they must not drop out of either half).
+  const olderThan = (cutoff) => `order_created_at.lt."${cutoff}",order_created_at.is.null`
+  // order_created_at alone can tie; id makes the page boundaries stable for
+  // the parallel history pages.
+  const ordered = (q) =>
+    q.order('order_created_at', { ascending: false }).order('id', { ascending: true })
+
+  // Recent orders first, then history in parallel pages, cached between
+  // refetches (see src/lib/ordersFetch.js). On a first load with nothing on
+  // screen, the recent half is shown as soon as it arrives.
+  const ordersRes = await fetchOrderRows({
+    userId,
+    hiddenIds,
+    maxRows: ORDERS_CEILING,
+    selectAllPaged,
+    recentQuery: (cutoff) => ordered(base(ORDER_COLUMNS).gte('order_created_at', cutoff)),
+    historyCountQuery: (cutoff) =>
+      base('id', { count: 'exact', head: true }).or(olderThan(cutoff)),
+    historyQuery: (cutoff) => ordered(base(ORDER_COLUMNS).or(olderThan(cutoff))),
+    onRecent: (rows) => {
+      if (appQueryClient.getQueryData(ORDERS_QUERY_KEY)) return
+      appQueryClient.setQueryData(
+        ORDERS_QUERY_KEY,
+        buildOrdersData(storesRes.data, rows, { historyLoading: true })
       )
-        .order('order_created_at', { ascending: false })
-        .range(from, to),
-    { maxRows: ORDERS_CEILING }
-  )
+    },
+  })
+  if (ordersRes.error) console.error('[orders] fetch failed', ordersRes.error)
 
-  const hasShopeeStore = (storesRes.data ?? []).some((store) => store.platform === 'shopee')
+  return buildOrdersData(storesRes.data, ordersRes.rows, {
+    truncated: ordersRes.truncated === true,
+  })
+}
+
+// Only the order_items columns mapSupabaseOrder reads; orders stay '*' so a
+// column added later can't silently go missing from the list.
+const ORDER_COLUMNS = '*, order_items(product_name, variant_name, quantity, price, image_url)'
+
+function buildOrdersData(stores, rows, { truncated = false, historyLoading = false } = {}) {
+  const storesData = stores ?? []
+  const hasShopeeStore = storesData.some((store) => store.platform === 'shopee')
 
   const storeNames = {}
   const storeShopIds = {}
   const bigsellerStoreIds = new Set()
-  ;(storesRes.data ?? []).forEach((store) => {
+  storesData.forEach((store) => {
     storeNames[store.id] = store.shop_name || store.shop_id
     storeShopIds[store.id] = store.shop_id
     // Read-only TikTok store fed by the BigSeller extension (stores.ingest_source).
     if (store.ingest_source === 'bigseller') bigsellerStoreIds.add(store.id)
   })
 
-  const orders =
-    !ordersRes.error && ordersRes.data
-      ? ordersRes.data.map((row) => mapSupabaseOrder(row, storeNames, bigsellerStoreIds, storeShopIds))
-      : []
+  const orders = (rows ?? []).map((row) =>
+    mapSupabaseOrder(row, storeNames, bigsellerStoreIds, storeShopIds)
+  )
 
   return {
     orders,
-    ordersTruncated: ordersRes.truncated === true,
+    ordersTruncated: truncated,
+    // True only on a first load, while older orders are still coming in.
+    historyLoading,
     hasShopeeStore,
   }
 }
@@ -1531,6 +1566,9 @@ export default function Orders() {
   // True only when the paged fetch hit ORDERS_CEILING, i.e. the list on screen
   // really is incomplete. Surfaced to the user — never silently swallowed.
   const ordersTruncated = ordersData?.ordersTruncated ?? false
+  // First load only: recent orders are on screen, older ones still loading,
+  // so the Completed / Cancelled counts are not final yet.
+  const historyLoading = ordersData?.historyLoading === true
 
   // Gates performSync below — see hasShopeeStoreRef. Synced from query data
   // (rather than set inline in the query function) since fetchOrdersQuery is
@@ -2498,6 +2536,13 @@ export default function Orders() {
           )}
         </div>
       </div>
+
+      {historyLoading && (
+        <p className="mx-4 mb-2 flex items-center gap-1.5 text-xs text-muted-foreground">
+          <Loader2 className="h-3 w-3 animate-spin" />
+          {t('orders.loadingOlder')}
+        </p>
+      )}
 
       {ordersTruncated && (
         <div className="mx-4 mb-3 flex items-start gap-2 rounded-xl border border-yellow-300 bg-yellow-50 p-3">

@@ -727,6 +727,7 @@ export default {
     catchingUpHint: '此店铺的订单数量超过单次同步上限 —— 请继续同步以补齐。',
     printAll: '打印全部运单',
     printAllCount: '打印全部运单（{{count}}）',
+    loadingOlder: '正在加载更早的订单…',
     truncated: '仅显示最近 {{count}} 个订单 —— 更早的订单未加载，因此以下计数和搜索不包含它们。',
     unknownBuyer: '未知买家',
     buyerHidden: '买家信息已被 {{platform}} 隐藏 —— 请查看运单面单',
