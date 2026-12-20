@@ -424,6 +424,8 @@ export default {
       description: '未来 18 天内的空闲时段。最多可选 {{max}} 个 —— 每个都会成为独立的秒杀场次。',
       noFreeSlots: '此店铺在未来 18 天内没有空闲时段。',
       justCopied: '刚刚已复制',
+      wholeDay: '整天 ({{count}})',
+      selectDay: '选择 {{date}} 的全部空闲时段',
       selectedCount: '已选 {{picked}} / {{max}}',
       estimate: '约 {{duration}} —— 每分钟 {{perMin}} 次的频率限制',
       atCap: '上限为 {{max}} 个 —— 批处理在本页面内运行，再多会让你在此等待过久。',
