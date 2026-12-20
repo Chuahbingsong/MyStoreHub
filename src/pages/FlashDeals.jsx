@@ -1053,6 +1053,45 @@ function CopySlotResult({ entry, tickMs }) {
 }
 
 /**
+ * "Whole day" row shown above the first slot of each date in the picker.
+ * Checked when every free slot on that date is picked, half-checked when some
+ * are. Disabled at the cap unless the day is already fully picked (so it can
+ * still be cleared), and when the date has no free slot left.
+ */
+function DayHeader({ date, ids, picked, atCap, onToggle }) {
+  const { t } = useTranslation()
+  const count = ids.reduce((n, id) => n + (picked.has(id) ? 1 : 0), 0)
+  const all = ids.length > 0 && count === ids.length
+  const some = count > 0 && !all
+  const disabled = ids.length === 0 || (atCap && !all)
+
+  return (
+    <label
+      className={cn(
+        'flex items-center gap-2.5 border-b border-[#ECECEC] bg-[#F9FAFB] px-3 py-2 first:rounded-t-xl',
+        disabled ? 'opacity-45' : 'cursor-pointer active:bg-[#F3F4F6]'
+      )}
+    >
+      <input
+        type="checkbox"
+        checked={all}
+        ref={(el) => {
+          if (el) el.indeterminate = some
+        }}
+        disabled={disabled}
+        onChange={() => onToggle(date)}
+        aria-label={t('flashDeals.picker.selectDay', { date })}
+        className="h-5 w-5 shrink-0 rounded border-[#E8E6E1] accent-[#2563EB] disabled:cursor-not-allowed"
+      />
+      <span className="text-xs font-medium tabular-nums text-[#1F2937]">{date}</span>
+      <span className="ml-auto shrink-0 text-[11px] text-[#2563EB]">
+        {t('flashDeals.picker.wholeDay', { count: ids.length })}
+      </span>
+    </label>
+  )
+}
+
+/**
  * Multi-select slot picker, opened over the Copy sheet.
  *
  * Checkboxes rather than a native multi-select: at 390px a native multiple
@@ -1076,7 +1115,49 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
     return out
   }, [slots, nowMs])
 
+  // Free slot ids per local date, chronological. A day can straddle two risk
+  // buckets (the 48h / 7-day lines fall mid-day), so "whole day" is computed
+  // across all buckets: picking a day means every free slot on that date.
+  // Slots copied this session (consumedSlotIds) are excluded — they can't be
+  // picked one by one either.
+  const dayIds = useMemo(() => {
+    const out = new Map()
+    const sorted = [...(slots ?? [])].sort(
+      (a, b) => new Date(a.start_time).getTime() - new Date(b.start_time).getTime()
+    )
+    for (const s of sorted) {
+      const id = String(s.timeslot_id)
+      if (consumedSlotIds.has(id)) continue
+      const { date } = slotRange(s)
+      if (!out.has(date)) out.set(date, [])
+      out.get(date).push(id)
+    }
+    return out
+  }, [slots, consumedSlotIds])
+
   const atCap = picked.size >= COPY_MAX_SLOTS
+
+  // Select every free slot on one date (up to the cap, earliest first), or
+  // clear them all if the whole day is already picked.
+  const toggleDay = useCallback(
+    (date) => {
+      const ids = dayIds.get(date) ?? []
+      setPicked((prev) => {
+        const out = new Set(prev)
+        const all = ids.length > 0 && ids.every((id) => out.has(id))
+        if (all) {
+          for (const id of ids) out.delete(id)
+        } else {
+          for (const id of ids) {
+            if (out.size >= COPY_MAX_SLOTS) break
+            out.add(id)
+          }
+        }
+        return out
+      })
+    },
+    [dayIds]
+  )
 
   const toggle = useCallback((id, next) => {
     setPicked((prev) => {
@@ -1138,9 +1219,10 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
                   </p>
 
                   <div className="rounded-xl border border-[#E8E6E1] bg-white">
-                    {rows.map((s) => {
+                    {rows.map((s, i) => {
                       const id = String(s.timeslot_id)
                       const { date, range, nextDay } = slotRange(s)
+                      const firstOfDay = i === 0 || slotRange(rows[i - 1]).date !== date
                       // Copied this session but not yet re-synced, so the
                       // server's occupancy guard still reads it as free —
                       // see consumedSlotIds in FlashDeals.
@@ -1148,7 +1230,19 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
                       const checked = picked.has(id)
                       const blocked = consumed || (!checked && atCap)
 
-                      return (
+                      const dayHeader = firstOfDay ? (
+                        <DayHeader
+                          key={`day-${date}`}
+                          date={date}
+                          ids={dayIds.get(date) ?? []}
+                          picked={picked}
+                          atCap={atCap}
+                          onToggle={toggleDay}
+                        />
+                      ) : null
+
+                      return [
+                        dayHeader,
                         <label
                           key={id}
                           className={cn(
@@ -1177,8 +1271,8 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
                               {t('flashDeals.picker.justCopied')}
                             </span>
                           )}
-                        </label>
-                      )
+                        </label>,
+                      ]
                     })}
                   </div>
                 </div>

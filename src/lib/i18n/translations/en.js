@@ -459,6 +459,8 @@ export default {
         'Free slots in the 18-day horizon. Pick up to {{max}} — each one becomes its own flash sale.',
       noFreeSlots: 'No free slots in the 18-day horizon for this store.',
       justCopied: 'just copied',
+      wholeDay: 'Whole day ({{count}})',
+      selectDay: 'Select all free slots on {{date}}',
       selectedCount: '{{picked}} of {{max}} selected',
       estimate: '~{{duration}} — {{perMin}}/min rate limit',
       atCap:
