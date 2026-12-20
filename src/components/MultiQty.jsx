@@ -10,11 +10,12 @@ import { useQtyLabels } from '@/hooks/useQtyLabels'
  * When the variant names a piece count the badge reads "x2 sets" and a second
  * pink badge spells out the total ("= 4 pcs total"). `stacked` puts that total
  * on its own line (detail sheet, Scan); otherwise it follows inline (the
- * one-line Orders summary, which truncates).
+ * one-line Orders summary, which truncates). `store` is the store's name,
+ * so Kardon and Big Hammer can count a bare "2 Bottles" (see multiQty.js).
  */
-export function QtyMark({ qty, variant, prefix = 'x', stacked = false }) {
+export function QtyMark({ qty, variant, store, prefix = 'x', stacked = false }) {
   const labels = useQtyLabels()
-  if (!isMultiQty(qty, variant)) {
+  if (!isMultiQty(qty, variant, store)) {
     return (
       <>
         {prefix}
@@ -22,7 +23,7 @@ export function QtyMark({ qty, variant, prefix = 'x', stacked = false }) {
       </>
     )
   }
-  const { qty: qtyText, total } = labels(qty, variant, prefix)
+  const { qty: qtyText, total } = labels(qty, variant, prefix, store)
   return (
     <>
       <span className={MULTI_QTY_BADGE_CLS}>{qtyText}</span>
