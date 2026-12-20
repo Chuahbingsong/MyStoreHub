@@ -68,17 +68,42 @@ const PIECE_PATTERNS = [
   // Deliberately NOT "2 in 1" / "3in1": that is usually one combined item.
 ]
 
+// Stores whose variants name a count as a bare number before a word —
+// "2 Bottles + Tools", "3 Bottle" — with no "pcs". Only these stores read
+// that as a count; elsewhere "2 Bottles" stays one line as before. Matched
+// on the store's name, case-insensitive.
+export const NUMBER_COUNT_STORES = ['kardon', 'big hammer']
+
+// A bare number followed by a word, at the start of the name or after a
+// space, comma or bracket: "2 Bottles", "Set (No cloth),3 Bottle". NOT:
+// - a bare number or a number before a bracket ("2", "4 (Nightlight)") —
+//   in these stores those are style numbers, priced the same as style 1;
+// - part of a bigger number, word or fraction ("20 000mAh", "Weight500G",
+//   'Side Inlet 1/2"', "30*30cm") or a dimension ("10 x 20cm");
+// - a size, unit or ordinal ("500ML", "3 inch", "2m", "3D", "2XL", "2nd");
+// - "2 in 1", which is one combined item.
+const NUMBER_COUNT_PATTERN =
+  /(?<![a-z\d.*/×])(\d+)\s?(?=[a-z\u4e00-\u9fff])(?!(?:mm|cm|m|ml|l|g|kg|v|w|mah|gb|tb|inch|in|ft|pin|hz|d|k|st|nd|rd|th|x*[sl])(?![a-z]))(?!x\s?\d)/g
+
+/** True for a store whose bare "2 Bottles"-style numbers count as pieces. */
+export function countsBareNumbers(store) {
+  return Boolean(store) && NUMBER_COUNT_STORES.includes(String(store).trim().toLowerCase())
+}
+
 /**
  * THE detection: how many pieces one unit of this variant is, when its name
  * says 2 or more ("2pcs", "Set of 2", "x2", "2件", …). null when it names no
  * piece count, names only 1, or names more than VARIANT_PIECES_MAX. With
- * several counts in one name the largest wins. Cases: multiQty.test.js.
+ * several counts in one name the largest wins. `store` is the store's name:
+ * for Kardon and Big Hammer a bare "2 Bottles" counts too (see
+ * NUMBER_COUNT_STORES). Cases: multiQty.test.js.
  */
-export function piecesInVariant(variant) {
+export function piecesInVariant(variant, store) {
   if (!variant) return null
   const text = String(variant).toLowerCase()
   let best = null
-  for (const pattern of PIECE_PATTERNS) {
+  const patterns = countsBareNumbers(store) ? [...PIECE_PATTERNS, NUMBER_COUNT_PATTERN] : PIECE_PATTERNS
+  for (const pattern of patterns) {
     for (const match of text.matchAll(pattern)) {
       const n = Number(match[1])
       if (n >= MULTI_QTY_MIN && n <= VARIANT_PIECES_MAX && (best === null || n > best)) best = n
@@ -88,8 +113,8 @@ export function piecesInVariant(variant) {
 }
 
 /** Pieces to actually pack: quantity × pieces per unit (1 when unstated). */
-export function piecesToPack(qty, variant) {
-  return (Number(qty) || 0) * (piecesInVariant(variant) ?? 1)
+export function piecesToPack(qty, variant, store) {
+  return (Number(qty) || 0) * (piecesInVariant(variant, store) ?? 1)
 }
 
 /**
@@ -101,13 +126,13 @@ export function piecesToPack(qty, variant) {
  *   total", thumb "4 pcs" (the small photo badge has no room for the sum).
  * - Otherwise: qty "x2", no total, thumb "x2" — as before.
  */
-export function multiQtyLabels(qty, variant, t, prefix = 'x') {
-  if (piecesInVariant(variant) === null) {
+export function multiQtyLabels(qty, variant, t, prefix = 'x', store) {
+  if (piecesInVariant(variant, store) === null) {
     const plain = `${prefix}${qty}`
     return { qty: plain, total: null, thumb: plain }
   }
   const count = Number(qty) || 0
-  const pieces = piecesToPack(qty, variant)
+  const pieces = piecesToPack(qty, variant, store)
   return {
     qty: t('multiQty.sets', { prefix, count }),
     total: t('multiQty.total', { count: pieces }),
@@ -116,6 +141,6 @@ export function multiQtyLabels(qty, variant, t, prefix = 'x') {
 }
 
 /** Pink when the line holds 2+ pieces — by quantity OR by the variant name. */
-export function isMultiQty(qty, variant) {
-  return (Number(qty) || 0) >= MULTI_QTY_MIN || piecesInVariant(variant) !== null
+export function isMultiQty(qty, variant, store) {
+  return (Number(qty) || 0) >= MULTI_QTY_MIN || piecesInVariant(variant, store) !== null
 }

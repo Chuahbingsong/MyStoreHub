@@ -10,5 +10,5 @@ import { useTranslation } from '@/lib/i18n/I18nContext'
  */
 export function useQtyLabels() {
   const { t } = useTranslation()
-  return (qty, variant, prefix = 'x') => multiQtyLabels(qty, variant, t, prefix)
+  return (qty, variant, prefix = 'x', store) => multiQtyLabels(qty, variant, t, prefix, store)
 }

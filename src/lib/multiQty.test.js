@@ -75,6 +75,82 @@ test('piecesInVariant cases', () => {
   assert.deepEqual(failures, [])
 })
 
+// Kardon and Big Hammer only: a bare number before a word counts too
+// ("2 Bottles + Tools"). Real variant names from those two stores.
+export const NUMBER_STORE_CASES = [
+  // --- should trigger ---
+  ['2 Bottles + Tools🔥', 2],
+  ['3 Bottle + Tools🔥', 3],
+  ['2 Bottle', 2],
+  ['3 Bottles', 3],
+  ['3 Bottle🔥', 3],
+  ['Set (No cloth),3 Bottle (300ML)', 3],
+  ['Black,2 pcs', 2],
+  ['Grey,4 pcs', 4],
+  ['Tools Set (x2)', 2],
+  ['10 pcs🔥', 10],
+  // --- should NOT trigger ---
+  ['1 Bottle + Tools', null],
+  ['Black (1pcs)', null],
+  ['2', null], // style number (carrot knife style 1 and 2 cost the same)
+  ['4 (Nightlight)🔥', null],
+  ['5 (Light)', null],
+  ['4 (Premium Black)', null],
+  ['Weight500G+brushhead', null],
+  ['Side Inlet 1/2"', null],
+  ['Top Inlet 3/4"', null],
+  ['Black,20 000mAh', null],
+  ['Smart clip(50000mAh)', null],
+  ['20000mah+Smart Clip', null],
+  ['500ML', null],
+  ['Red (120ML)', null],
+  ['Cloth (30*30cm)', null],
+  ['Glass Oil (50ml)', null],
+  ['Tape x1', null],
+  ['2 in 1', null],
+  ['3in1', null],
+  ['3D Printing', null],
+  ['2XL', null],
+  ['2nd Gen', null],
+  ['3 inch', null],
+  ['10 x 20cm', null],
+  ['10x20cm', null],
+]
+
+test('bare-number counts in Kardon and Big Hammer', () => {
+  for (const store of ['Kardon', 'Big Hammer', 'big hammer']) {
+    const failures = NUMBER_STORE_CASES.filter(([variant, want]) => piecesInVariant(variant, store) !== want).map(
+      ([variant, want]) => `${store} ${JSON.stringify(variant)}: want ${want}, got ${piecesInVariant(variant, store)}`
+    )
+    assert.deepEqual(failures, [])
+  }
+})
+
+test('other stores ignore bare numbers, as before', () => {
+  for (const store of ['Cats Play Toy', 'Meow Fun Toy', undefined]) {
+    assert.equal(piecesInVariant('2 Bottles + Tools🔥', store), null)
+    assert.equal(piecesInVariant('3 Bottle', store), null)
+    assert.equal(piecesInVariant('Black,2 pcs', store), 2)
+  }
+  // The existing cases still hold in the two stores.
+  const failures = PIECE_CASES.filter(([variant, want]) => piecesInVariant(variant, 'Kardon') !== want).map(
+    ([variant, want]) => `${JSON.stringify(variant)}: want ${want}, got ${piecesInVariant(variant, 'Kardon')}`
+  )
+  assert.deepEqual(failures, [])
+})
+
+test('Kardon labels and total for "2 Bottles + Tools"', () => {
+  const t = translator(en)
+  assert.equal(isMultiQty(1, '2 Bottles + Tools🔥', 'Kardon'), true)
+  assert.equal(isMultiQty(1, '2 Bottles + Tools🔥', 'Cats Play Toy'), false)
+  assert.equal(piecesToPack(3, '2 Bottles + Tools🔥', 'Big Hammer'), 6)
+  assert.deepEqual(multiQtyLabels(2, '3 Bottle', t, 'x', 'Kardon'), {
+    qty: 'x2 sets',
+    total: '= 6 pcs total',
+    thumb: '6 pcs',
+  })
+})
+
 test('isMultiQty: quantity alone, variant alone, neither', () => {
   assert.equal(isMultiQty(2, 'Red'), true)
   assert.equal(isMultiQty(1, '2pcs'), true)

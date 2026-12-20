@@ -1125,7 +1125,7 @@ function CopyButton({ text, size = 'h-3.5 w-3.5' }) {
 // old joined string ("Name (Variant) x2, …") — inline spans only, so the line
 // still truncates exactly as before; the variant is emphasised and a 2+
 // quantity gets the pink badge.
-function itemsSummary(t, items) {
+function itemsSummary(t, items, store) {
   return items.map((item, i) => (
     <Fragment key={i}>
       {i > 0 && ', '}
@@ -1137,7 +1137,7 @@ function itemsSummary(t, items) {
           {')'}
         </>
       )}{' '}
-      <QtyMark qty={item.qty} variant={item.variant} />
+      <QtyMark qty={item.qty} variant={item.variant} store={store} />
     </Fragment>
   ))
 }
@@ -1298,7 +1298,7 @@ function OrderCard({
 
         <div className="mt-3 flex items-center gap-2.5 overflow-x-auto pb-0.5">
           {order.items.map((item, i) =>
-            isMultiQty(item.qty, item.variant) ? (
+            isMultiQty(item.qty, item.variant, order.storeName) ? (
               // `flex` so the wrapper hugs the 40px photo exactly (no inline
               // line-box gap under the <img>); the badge is an overlay only.
               <div key={i} className="relative flex shrink-0">
@@ -1309,7 +1309,7 @@ function OrderCard({
                   className="h-10 w-10"
                 />
                 <span className={MULTI_QTY_THUMB_BADGE_CLS} aria-hidden="true">
-                  {qtyLabels(item.qty, item.variant).thumb}
+                  {qtyLabels(item.qty, item.variant, 'x', order.storeName).thumb}
                 </span>
               </div>
             ) : (
@@ -1323,7 +1323,7 @@ function OrderCard({
             )
           )}
         </div>
-        <p className="mt-1.5 truncate text-xs leading-snug text-[#6B7280]">{itemsSummary(t, order.items)}</p>
+        <p className="mt-1.5 truncate text-xs leading-snug text-[#6B7280]">{itemsSummary(t, order.items, order.storeName)}</p>
 
         {order.courier && (
           <div className="mt-2.5 flex flex-wrap items-center gap-2">
@@ -2855,7 +2855,7 @@ export default function Orders() {
                         key={i}
                         className={cn(
                           'flex items-center gap-3',
-                          isMultiQty(item.qty, item.variant) && cn('rounded-lg', MULTI_QTY_LINE_CLS, MULTI_QTY_ROW_BLEED_CLS)
+                          isMultiQty(item.qty, item.variant, selectedOrder.storeName) && cn('rounded-lg', MULTI_QTY_LINE_CLS, MULTI_QTY_ROW_BLEED_CLS)
                         )}
                       >
                         <ItemThumb
@@ -2879,7 +2879,7 @@ export default function Orders() {
                             className="text-lg font-extrabold tabular-nums text-[#1F2937]"
                             aria-label={`${t('orders.fields.qty')} ${item.qty}`}
                           >
-                            <QtyMark qty={item.qty} variant={item.variant} stacked />
+                            <QtyMark qty={item.qty} variant={item.variant} store={selectedOrder.storeName} stacked />
                           </p>
                           <p className="mt-1 text-sm font-semibold tabular-nums text-[#4B5563]">
                             RM {item.price.toFixed(2)}
