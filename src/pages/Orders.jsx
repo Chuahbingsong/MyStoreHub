@@ -1428,7 +1428,13 @@ async function fetchOrdersQuery() {
       )
     },
   })
-  if (ordersRes.error) console.error('[orders] fetch failed', ordersRes.error)
+  if (ordersRes.error) {
+    // Throw rather than return a partial list: React Query then keeps the
+    // orders already on screen (and retries) instead of replacing them with
+    // only the recent ones, which made tab counts drop.
+    console.error('[orders] fetch failed', ordersRes.error)
+    throw ordersRes.error
+  }
 
   return buildOrdersData(storesRes.data, ordersRes.rows, {
     truncated: ordersRes.truncated === true,

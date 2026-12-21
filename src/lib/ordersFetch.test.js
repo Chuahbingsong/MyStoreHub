@@ -132,3 +132,21 @@ test('parallel pager reports truncation at the ceiling', async () => {
   assert.equal(res.data.length, 2000)
   assert.equal(res.truncated, true)
 })
+
+test('parallel pager retries a failed page once', async () => {
+  const list = Array.from({ length: 2500 }, (_, i) => ({ id: i }))
+  let failed = false
+  const res = await fetchPagesParallel(
+    (from, to) => {
+      if (from === 1000 && !failed) {
+        failed = true
+        return Promise.resolve({ data: null, error: new Error('timeout') })
+      }
+      return Promise.resolve({ data: list.slice(from, to + 1), error: null })
+    },
+    2500,
+    { maxRows: 20_000 }
+  )
+  assert.equal(res.error, null)
+  assert.equal(res.data.length, 2500)
+})

@@ -20,7 +20,9 @@
 export const RECENT_DAYS = 30
 export const HISTORY_REFRESH_MS = 10 * 60 * 1000
 export const PAGE_SIZE = 1000
-export const PARALLEL_PAGES = 4
+// Two at a time: four heavy pages at once slowed the database enough that
+// pages hit Supabase's 8s statement timeout (seen live on 21 Dec).
+export const PARALLEL_PAGES = 2
 
 let historyCache = null
 
@@ -55,7 +57,14 @@ export async function fetchPagesParallel(buildPage, count, { maxRows, pageSize =
       batch.push(buildPage(p * pageSize, p * pageSize + pageSize - 1))
     }
     const results = await Promise.all(batch)
-    for (const res of results) {
+    for (let i = 0; i < results.length; i++) {
+      let res = results[i]
+      // One retry, on its own, for a page that failed (usually a timeout
+      // while the database was busy).
+      if (res.error) {
+        const from = (start + i) * pageSize
+        res = await buildPage(from, from + pageSize - 1)
+      }
       if (res.error) return { data: null, error: res.error, truncated: false }
       pages.push(res.data ?? [])
     }
