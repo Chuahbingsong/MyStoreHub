@@ -103,6 +103,18 @@ export default {
       orderCount_one: '{{count}} order',
       orderCount_other: '{{count}} orders',
     },
+    expiring: {
+      title: 'Ending soon',
+      loading: 'Checking discounts and vouchers…',
+      loadError: 'Could not check discounts and vouchers.',
+      empty: 'Nothing ends in the next 3 days.',
+      refresh: 'Refresh',
+      checkedAt: 'Checked {{time}}',
+      more_one: '{{count}} more ending soon →',
+      more_other: '{{count}} more ending soon →',
+      couldNotCheck: "Couldn't check: {{stores}}",
+      basis: 'Running discounts, vouchers and Shopee add-on / bundle deals that end within 3 days. Checked live every 15 minutes at most.',
+    },
     recentOrders: {
       title: 'Recent Orders',
       viewAll: 'View All →',

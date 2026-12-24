@@ -88,6 +88,18 @@ export default {
       orderCount_one: '{{count}} 个订单',
       orderCount_other: '{{count}} 个订单',
     },
+    expiring: {
+      title: '即将结束',
+      loading: '正在检查折扣和优惠券…',
+      loadError: '无法检查折扣和优惠券。',
+      empty: '未来 3 天内没有即将结束的活动。',
+      refresh: '刷新',
+      checkedAt: '{{time}} 已检查',
+      more_one: '还有 {{count}} 个即将结束 →',
+      more_other: '还有 {{count}} 个即将结束 →',
+      couldNotCheck: '无法检查：{{stores}}',
+      basis: '显示 3 天内结束的进行中折扣、优惠券及 Shopee 加购优惠 / 套装优惠。最多每 15 分钟实时检查一次。',
+    },
     recentOrders: {
       title: '最近订单',
       viewAll: '查看全部 →',
