@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useState } from 'react'
+import { useLocation } from 'react-router-dom'
 import { toast } from 'sonner'
 import { AlertTriangle, ChevronDown, ChevronUp, Copy, CopyPlus, Loader2, Package, Pencil, ReceiptText, RefreshCw, Trash2 } from 'lucide-react'
 import { Button } from '@/components/ui/button'
@@ -113,7 +114,7 @@ function DiscountProducts({ storeId, discountId }) {
   )
 }
 
-function PromoRow({ promo, store, nowMs, onAction }) {
+function PromoRow({ promo, store, nowMs, onAction, focusKey }) {
   const storeId = store.storeId
   const platform = store.platform
   const { t } = useTranslation()
@@ -156,7 +157,13 @@ function PromoRow({ promo, store, nowMs, onAction }) {
   const actionBtn = 'flex items-center gap-1 text-[11px] font-medium'
 
   return (
-    <li className="py-2.5">
+    <li
+      id={`promo-${storeId}:${promo.kind}-${promo.id}`}
+      className={cn(
+        'py-2.5',
+        focusKey === `${storeId}:${promo.kind}-${promo.id}` && '-mx-2 rounded-lg bg-amber-50 px-2 ring-1 ring-amber-300'
+      )}
+    >
       <div className="flex items-start gap-2">
         <div className="min-w-0 flex-1">
           <p className="text-sm font-medium text-[#1F2937]">{promo.name}</p>
@@ -231,7 +238,7 @@ function PromoRow({ promo, store, nowMs, onAction }) {
   )
 }
 
-function Section({ title, list, error, store, nowMs, onAction }) {
+function Section({ title, list, error, store, nowMs, onAction, focusKey }) {
   const { t } = useTranslation()
   return (
     <div className="mt-3">
@@ -248,7 +255,7 @@ function Section({ title, list, error, store, nowMs, onAction }) {
       ) : (
         <ul className="divide-y divide-[#F3F4F6]">
           {list.map((p) => (
-            <PromoRow key={`${p.kind}-${p.id}`} promo={p} store={store} nowMs={nowMs} onAction={onAction} />
+            <PromoRow key={`${p.kind}-${p.id}`} promo={p} store={store} nowMs={nowMs} onAction={onAction} focusKey={focusKey} />
           ))}
         </ul>
       )}
@@ -256,7 +263,7 @@ function Section({ title, list, error, store, nowMs, onAction }) {
   )
 }
 
-function StoreCard({ store, kind, nowMs, onAction }) {
+function StoreCard({ store, kind, nowMs, onAction, focusKey }) {
   const { t } = useTranslation()
   return (
     <div className="rounded-xl border border-[#ECECEC] bg-white p-4 shadow-sm">
@@ -285,6 +292,7 @@ function StoreCard({ store, kind, nowMs, onAction }) {
               store={store}
               nowMs={nowMs}
               onAction={(action, promo) => onAction(action, promo, store)}
+              focusKey={focusKey}
             />
           )}
           {/* Add-on and bundle deals are Shopee features; Lazada and TikTok
@@ -298,6 +306,7 @@ function StoreCard({ store, kind, nowMs, onAction }) {
                 store={store}
                 nowMs={nowMs}
                 onAction={(action, promo) => onAction(action, promo, store)}
+                focusKey={focusKey}
               />
               <Section
                 title={t('promotions.bundleDeals')}
@@ -306,6 +315,7 @@ function StoreCard({ store, kind, nowMs, onAction }) {
                 store={store}
                 nowMs={nowMs}
                 onAction={(action, promo) => onAction(action, promo, store)}
+                focusKey={focusKey}
               />
             </>
           )}
@@ -317,6 +327,7 @@ function StoreCard({ store, kind, nowMs, onAction }) {
               store={store}
               nowMs={nowMs}
               onAction={(action, promo) => onAction(action, promo, store)}
+              focusKey={focusKey}
             />
           )}
         </>
@@ -329,6 +340,10 @@ export default function Promotions({ kind = 'discount' }) {
   const { t } = useTranslation()
   const { formatTimeOfDay } = useDateTime()
 
+  // Set when opened from the dashboard's "Ending soon" card: that promotion
+  // is highlighted and scrolled into view once the Ongoing list loads.
+  const location = useLocation()
+  const focusKey = location.state?.focusPromo ?? null
   const [status, setStatus] = useState('ongoing')
   // One cached result per status tab, so switching tabs back is instant.
   const [byStatus, setByStatus] = useState({})
@@ -387,6 +402,12 @@ export default function Promotions({ kind = 'discount' }) {
   }
 
   const current = byStatus[status]
+
+  useEffect(() => {
+    if (!focusKey || status !== 'ongoing' || !current) return
+    const el = document.getElementById(`promo-${focusKey}`)
+    if (el) el.scrollIntoView({ behavior: 'smooth', block: 'center' })
+  }, [focusKey, status, current])
   const stores = current?.stores ?? []
   const title = kind === 'voucher' ? t('promotions.vouchersTitle') : t('promotions.discountsTitle')
   const formTarget = dialog && (dialog.action === 'edit' || dialog.action === 'duplicate') ? dialog : null
@@ -448,7 +469,7 @@ export default function Promotions({ kind = 'discount' }) {
           {/* Every store shows, empty or not, so a store with nothing running
               reads as "None" rather than looking like it was never checked. */}
           {stores.map((s) => (
-            <StoreCard key={s.storeId} store={s} kind={kind} nowMs={nowMs} onAction={onAction} />
+            <StoreCard key={s.storeId} store={s} kind={kind} nowMs={nowMs} onAction={onAction} focusKey={focusKey} />
           ))}
           <p className="pb-2 text-center text-[11px] text-[#9CA3AF]">{t('promotions.capNote')}</p>
         </div>

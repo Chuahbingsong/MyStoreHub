@@ -17,6 +17,7 @@ import { useTranslation } from '@/lib/i18n/I18nContext'
 import { formatRelativeToNow } from '@/lib/i18n/datetime'
 import { statusKeyFor } from '@/lib/orderStatus'
 import LazadaTokenBanner from '@/components/LazadaTokenBanner'
+import ExpiringPromosCard from '@/components/ExpiringPromosCard'
 import { useLazadaTokenHealth } from '@/lib/lazadaTokenHealth'
 import {
   BADGE_CLS,
@@ -407,7 +408,11 @@ export default function Dashboard() {
         {t('dashboard.stats.basis')}
       </p>
 
-      <section className="px-4">
+      {/* Loads on its own after the page, from a 15-minute cache — never holds
+          up the tiles above. See src/components/ExpiringPromosCard.jsx. */}
+      <ExpiringPromosCard storeId={store} />
+
+      <section className="mt-5 px-4">
         <h2 className="mb-2.5 font-semibold text-[#1F2937]">{t('dashboard.platforms.title')}</h2>
         <div className="grid grid-cols-2 gap-3">
           {loading
