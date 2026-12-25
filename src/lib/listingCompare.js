@@ -82,6 +82,28 @@ function flatKey(v) {
   return squash((v.options ?? []).join(' ') || v.name || '')
 }
 
+// Drops "(140 x 70 cm)"-style notes, but only where words are left, so
+// "6 (Pink)" keeps its colour and never turns into a bare "6".
+function stripNote(s) {
+  const t = String(s ?? '').replace(/[(（][^)）]*[)）]/g, ' ')
+  return /\p{L}/u.test(t) ? t : String(s ?? '')
+}
+
+function optionTexts(v) {
+  const opts = (v.options ?? []).length ? v.options : v.name ? [v.name] : []
+  return opts.map(stripNote)
+}
+
+// Without notes, all run together: "Bath Towel (140 x 70 cm)" = "BathTowel".
+function bareKey(v) {
+  return squash(optionTexts(v).join(' '))
+}
+
+// Words in any order: "Rotate Gold" = "Gold Rotate".
+function wordSet(v) {
+  return new Set(normText(optionTexts(v).join(' ')).split(' ').filter(Boolean))
+}
+
 function isPlain(product) {
   const vs = product.variants ?? []
   return vs.length <= 1 && (vs[0]?.options ?? []).length === 0
@@ -97,14 +119,19 @@ export function compareVariants(master, target) {
   const missing = []
 
   // A plain product (no variations) is present if the target product exists.
-  if (isPlain(master)) {
-    if (tVariants.length === 0) missing.push(...(master.variants ?? []))
+  // So is a product with a single variant when the target listing also sells
+  // just one thing.
+  const mVariants = master.variants ?? []
+  if (isPlain(master) || (mVariants.length === 1 && tVariants.length === 1)) {
+    if (tVariants.length === 0) missing.push(...mVariants)
     return { missing, extra: [] }
   }
 
   const bySku = new Map()
   const byKey = new Map()
   const byFlat = new Map()
+  const byBare = new Map()
+  const words = tVariants.map(wordSet)
   tVariants.forEach((v, i) => {
     const s = normSku(v.sku)
     if (s && !bySku.has(s)) bySku.set(s, i)
@@ -112,6 +139,8 @@ export function compareVariants(master, target) {
     if (k && !byKey.has(k)) byKey.set(k, i)
     const f = flatKey(v)
     if (f && !byFlat.has(f)) byFlat.set(f, i)
+    const b = bareKey(v)
+    if (b && !byBare.has(b)) byBare.set(b, i)
   })
 
   for (const mv of master.variants ?? []) {
@@ -125,6 +154,23 @@ export function compareVariants(master, target) {
     if (hit == null) {
       const f = flatKey(mv)
       if (f && byFlat.has(f)) hit = byFlat.get(f)
+    }
+    if (hit == null) {
+      const b = bareKey(mv)
+      if (b && byBare.has(b)) hit = byBare.get(b)
+    }
+    if (hit == null) {
+      // Every word of the Shopee variant appears in one target variant: same
+      // words in another order, or the target adds a tier ("Gold / Combo 5"
+      // for "Combo 5"). An unused target variant is preferred.
+      const mw = wordSet(mv)
+      if (mw.size > 0) {
+        const fits = []
+        words.forEach((tw, i) => {
+          if ([...mw].every((w) => tw.has(w))) fits.push(i)
+        })
+        hit = fits.find((i) => !used.has(i)) ?? fits[0] ?? null
+      }
     }
     if (hit == null && mv.name) {
       let best = -1
