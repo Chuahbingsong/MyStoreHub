@@ -1110,7 +1110,7 @@ function DayHeader({ date, ids, picked, atCap, onToggle }) {
  * Slots are grouped by lead time (see RISK_BUCKETS) but stay in chronological
  * order inside each group, so picking is still predictable.
  */
-function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected, onConfirm, nowMs }) {
+function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected, onConfirm, nowMs, slotNotes }) {
   const { t, locale } = useTranslation()
   // Seeded once per mount. The caller remounts this component each time it
   // opens (see pickerSeq), which is what makes reopening to adjust a choice
@@ -1275,10 +1275,16 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
                               +1
                             </span>
                           )}
-                          {consumed && (
+                          {consumed ? (
                             <span className="ml-auto shrink-0 text-[10px] text-gray-500">
                               {t('flashDeals.picker.justCopied')}
                             </span>
+                          ) : (
+                            slotNotes?.get(id) && (
+                              <span className="ml-auto shrink-0 text-[10px] text-yellow-800">
+                                {slotNotes.get(id)}
+                              </span>
+                            )
                           )}
                         </label>,
                       ]
@@ -1334,6 +1340,102 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
 }
 
 /**
+ * One other store's copy plan: how many variants map onto its own listings,
+ * and each one left out with the reason. Nothing here writes anything.
+ */
+function StorePlan({ store, plan, slotCount, chosenCount, onRetry }) {
+  const { t } = useTranslation()
+  const [open, setOpen] = useState(false)
+
+  if (!plan || plan.loading) {
+    return (
+      <div className="mt-4 rounded-xl border border-[#E8E6E1] bg-white p-3">
+        <p className="text-xs font-medium text-[#1F2937]">{store.shop_name}</p>
+        <p className="mt-1 flex items-center gap-1.5 text-[11px] text-gray-500">
+          <Loader2 className="h-3 w-3 animate-spin" /> {t('flashDeals.copy.planLoadingLong')}
+        </p>
+      </div>
+    )
+  }
+  if (plan.error) {
+    return (
+      <div className="mt-4 rounded-xl border border-red-200 bg-red-50 p-3">
+        <p className="text-xs font-medium text-red-700">
+          {store.shop_name}: {t('flashDeals.copy.planError')}
+        </p>
+        <p className="mt-0.5 text-[11px] text-red-700">{plan.error}</p>
+        <button
+          type="button"
+          onClick={onRetry}
+          className="mt-2 text-[11px] font-medium text-red-700 underline underline-offset-2"
+        >
+          {t('flashDeals.copy.retry')}
+        </button>
+      </div>
+    )
+  }
+
+  const { items, counts, notes } = plan.data
+  const left = items.flatMap((item) =>
+    item.models.filter((m) => m.skip).map((m) => ({ item, m }))
+  )
+  const nothing = counts.variantsReady === 0
+
+  return (
+    <div className={cn('mt-4 rounded-xl border p-3', nothing ? 'border-yellow-300 bg-yellow-50' : 'border-[#E8E6E1] bg-white')}>
+      <p className="text-xs font-medium text-[#1F2937]">{store.shop_name}</p>
+      <p className="mt-0.5 text-[11px] text-[#1F2937]">
+        {nothing
+          ? t('flashDeals.copy.planNothing')
+          : t('flashDeals.copy.planSummary', {
+              items: counts.itemsReady,
+              totalItems: counts.items,
+              variants: counts.variantsReady,
+              totalVariants: counts.variants,
+            })}
+      </p>
+      {chosenCount > 0 && !nothing && (
+        <p className="mt-0.5 text-[11px] text-gray-500">
+          {slotCount === chosenCount
+            ? t('flashDeals.copy.planSlotsAll', { count: slotCount })
+            : t('flashDeals.copy.planSlotsSome', { count: slotCount, total: chosenCount })}
+        </p>
+      )}
+      {(notes ?? []).map((n) => (
+        <p key={n} className="mt-0.5 text-[10px] text-yellow-800">{n}</p>
+      ))}
+      <p className="mt-0.5 text-[10px] text-gray-500">{t('flashDeals.copy.planPricesNote')}</p>
+      {left.length > 0 && (
+        <>
+          <button
+            type="button"
+            onClick={() => setOpen((v) => !v)}
+            className="mt-2 flex items-center gap-1 text-[11px] font-medium text-[#2563EB]"
+          >
+            <ChevronRight className={cn('h-3.5 w-3.5 transition-transform', open && 'rotate-90')} />
+            {t('flashDeals.copy.planLeftOut', { count: left.length })}
+          </button>
+          {open && (
+            <ul className="mt-1.5 space-y-1">
+              {left.map(({ item, m }) => (
+                <li key={`${item.sourceItemId}:${m.sourceModelId}`} className="text-[10px] leading-snug text-gray-600">
+                  <span className="text-[#1F2937]">{item.sourceTitle}</span>
+                  {m.sourceModelName ? ` · ${m.sourceModelName}` : ''} —{' '}
+                  {t(`flashDeals.copy.skip.${m.skip}`, { price: m.targetPrice != null ? Number(m.targetPrice).toFixed(2) : '?' })}
+                  {m.skip === 'item_missing' && item.possible && (
+                    <span className="text-gray-500"> ({t('flashDeals.copy.closest', { title: item.possible.title })})</span>
+                  )}
+                </li>
+              ))}
+            </ul>
+          )}
+        </>
+      )}
+    </div>
+  )
+}
+
+/**
  * Copy screen. Order is: choose slots (via the popup above) → review the chosen
  * slots and the items that will be written → confirm for real.
  *
@@ -1344,6 +1446,7 @@ function SlotPickerDialog({ open, onOpenChange, slots, consumedSlotIds, selected
 function CopySheet({
   open,
   sale,
+  stores,
   items,
   itemsLoading,
   onClose,
@@ -1356,7 +1459,15 @@ function CopySheet({
   tickMs,
 }) {
   const { t } = useTranslation()
+  // Every upcoming slot (shop-independent), and per store the slots that
+  // already hold a session there. A slot is offered when at least one ticked
+  // store has it free; each store only gets the slots free for it.
   const [slots, setSlots] = useState(null)
+  const [takenByStore, setTakenByStore] = useState(() => new Map())
+  // Ticked stores. The session's own store is ticked to start with.
+  const [targets, setTargets] = useState(() => new Set())
+  // Per other store: { loading, error, data } from ?action=cross-plan.
+  const [plans, setPlans] = useState({})
   // Distinct from `slots === []`: a query failure must never be indistinguishable
   // from a genuinely empty result, or a broken query silently looks like "no free
   // slots" with nothing telling the user their store isn't actually fully booked.
@@ -1373,6 +1484,12 @@ function CopySheet({
   // silently clear the slots the user just picked, right as the results appear.
   const saleId = sale?.id ?? null
   const storeId = sale?.store_id ?? null
+  const shopeeStores = useMemo(() => {
+    const list = (stores ?? []).filter((s) => s.id !== storeId)
+    const own = (stores ?? []).find((s) => s.id === storeId) ?? (storeId ? { id: storeId, shop_name: sale?.stores?.shop_name ?? '' } : null)
+    return own ? [own, ...list] : list
+  }, [stores, storeId, sale])
+  const storeIdsKey = shopeeStores.map((s) => s.id).join(',')
 
   const loadSlots = useCallback(async () => {
     setSlots(null)
@@ -1380,6 +1497,7 @@ function CopySheet({
     setChosen([])
     setPickerOpen(false)
     const nowIso = new Date().toISOString()
+    const storeIds = storeIdsKey ? storeIdsKey.split(',') : [storeId]
     const [
       { data: allSlots, error: slotsErr },
       { data: taken, error: takenErr },
@@ -1393,13 +1511,13 @@ function CopySheet({
           .order('start_time')
           .range(from, to)
       ),
-      supabase.from('flash_sales').select('timeslot_id').eq('store_id', storeId),
+      supabase.from('flash_sales').select('store_id, timeslot_id').in('store_id', storeIds).gt('end_time', nowIso),
       // A session auto-renew just created only reaches flash_sales on the next
       // sync; until then its attempt row is what marks the slot as taken.
       supabase
         .from('flash_sale_renew_attempts')
-        .select('timeslot_id')
-        .eq('store_id', storeId)
+        .select('store_id, timeslot_id')
+        .in('store_id', storeIds)
         .in('status', ['pending', 'success', 'partial', 'unverified']),
     ])
     // A missing auto-renew table (migration not applied) means auto-renew has
@@ -1410,23 +1528,27 @@ function CopySheet({
       console.error('[flash-deals] failed to load free slots', err)
       return { error: err }
     }
-    // Occupancy is per-store: another shop holding this slot is irrelevant.
-    const takenIds = new Set(
-      [...(taken ?? []), ...(renewTaken ?? [])].map((t) => String(t.timeslot_id))
-    )
-    return { slots: (allSlots ?? []).filter((s) => !takenIds.has(String(s.timeslot_id))) }
-  }, [storeId])
+    // Occupancy is per store: another shop holding this slot is irrelevant.
+    const takenMap = new Map(storeIds.map((id) => [id, new Set()]))
+    for (const t of [...(taken ?? []), ...(renewTaken ?? [])]) {
+      takenMap.get(t.store_id)?.add(String(t.timeslot_id))
+    }
+    return { slots: allSlots ?? [], taken: takenMap }
+  }, [storeId, storeIdsKey])
 
   useEffect(() => {
     if (!open || !saleId) return
     let cancelled = false
 
     ;(async () => {
+      setTargets(new Set([storeId]))
+      setPlans({})
       const result = await loadSlots()
       if (cancelled) return
       if (result.error) {
         setSlotsError(result.error.message || t('flashDeals.copy.loadSlotsError'))
       } else {
+        setTakenByStore(result.taken)
         setSlots(result.slots)
       }
     })()
@@ -1434,14 +1556,87 @@ function CopySheet({
     return () => {
       cancelled = true
     }
-  }, [open, saleId, loadSlots, t])
+  }, [open, saleId, storeId, loadSlots, t])
+
+  // Plan for every ticked OTHER store, fetched once per open.
+  const loadPlan = useCallback(
+    async (targetId) => {
+      setPlans((prev) => ({ ...prev, [targetId]: { loading: true } }))
+      try {
+        const {
+          data: { session },
+        } = await supabase.auth.getSession()
+        if (!session) throw new Error('not logged in')
+        const res = await fetch(apiUrl('/api/shopee/copy-flash-sale?action=cross-plan'), {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${session.access_token}`, 'Content-Type': 'application/json' },
+          body: JSON.stringify({ source_row_id: saleId, target_store_id: targetId }),
+        })
+        const data = await res.json().catch(() => ({}))
+        if (!res.ok || !data.success) throw new Error(data.error ?? `HTTP ${res.status}`)
+        setPlans((prev) => ({ ...prev, [targetId]: { data } }))
+      } catch (err) {
+        setPlans((prev) => ({ ...prev, [targetId]: { error: describeRequestError(t, err, err.message) } }))
+      }
+    },
+    [saleId, t]
+  )
+
+  const toggleTarget = useCallback(
+    (id, next) => {
+      setTargets((prev) => {
+        const out = new Set(prev)
+        if (next) out.add(id)
+        else out.delete(id)
+        return out
+      })
+      if (next && id !== storeId && !plans[id]) loadPlan(id)
+    },
+    [storeId, plans, loadPlan]
+  )
+
+  const tickedStores = useMemo(() => shopeeStores.filter((s) => targets.has(s.id)), [shopeeStores, targets])
+
+  // Slots each ticked store can take: not booked there, not filled this visit.
+  const freeFor = useCallback(
+    (sid, slotId) => !(takenByStore.get(sid)?.has(slotId)) && !consumedSlotIds.has(`${sid}:${slotId}`),
+    [takenByStore, consumedSlotIds]
+  )
+  const pickerSlots = useMemo(
+    () =>
+      (slots ?? []).filter((s) => {
+        const id = String(s.timeslot_id)
+        return tickedStores.some((st) => !takenByStore.get(st.id)?.has(id))
+      }),
+    [slots, tickedStores, takenByStore]
+  )
+  const consumedAll = useMemo(() => {
+    const out = new Set()
+    for (const s of pickerSlots) {
+      const id = String(s.timeslot_id)
+      if (!tickedStores.some((st) => freeFor(st.id, id))) out.add(id)
+    }
+    return out
+  }, [pickerSlots, tickedStores, freeFor])
+  const slotNotes = useMemo(() => {
+    const out = new Map()
+    if (tickedStores.length < 2) return out
+    for (const s of pickerSlots) {
+      const id = String(s.timeslot_id)
+      const n = tickedStores.filter((st) => freeFor(st.id, id)).length
+      if (n > 0 && n < tickedStores.length) {
+        out.set(id, t('flashDeals.copy.freeInStores', { count: n, total: tickedStores.length }))
+      }
+    }
+    return out
+  }, [pickerSlots, tickedStores, freeFor, t])
 
   const enabled = useMemo(() => (items ?? []).filter((i) => i.status === 1), [items])
   const itemIds = useMemo(() => new Set(enabled.map((i) => i.item_id)), [enabled])
 
   const slotsById = useMemo(
-    () => new Map((slots ?? []).map((s) => [String(s.timeslot_id), s])),
-    [slots]
+    () => new Map(pickerSlots.map((s) => [String(s.timeslot_id), s])),
+    [pickerSlots]
   )
   // Chronological regardless of the order they were ticked, so the batch runs
   // soonest-first — if it gets interrupted, the slots that mattered most are
@@ -1455,7 +1650,40 @@ function CopySheet({
     [chosen, slotsById]
   )
 
-  const canConfirm = COPY_ENABLED && chosenSlots.length > 0 && !copying && enabled.length > 0
+  // One job per ticked store and slot free for it. Another store's job
+  // carries its mapped pairs; a store whose plan isn't ready adds none.
+  const jobs = useMemo(() => {
+    const out = []
+    for (const st of tickedStores) {
+      let pairs = null
+      if (st.id !== storeId) {
+        const plan = plans[st.id]?.data
+        if (!plan) continue
+        pairs = plan.items.flatMap((item) =>
+          item.models
+            .filter((m) => !m.skip)
+            .map((m) => ({
+              source_item_id: item.sourceItemId,
+              source_model_id: m.sourceModelId,
+              target_item_id: item.targetItemId,
+              target_model_id: m.targetModelId,
+              quota: m.quota,
+            }))
+        )
+        if (pairs.length === 0) continue
+      } else if (enabled.length === 0) {
+        continue
+      }
+      for (const slot of chosenSlots) {
+        if (freeFor(st.id, String(slot.timeslot_id))) out.push({ storeId: st.id, storeName: st.shop_name, slot, pairs })
+      }
+    }
+    return out
+  }, [tickedStores, storeId, plans, enabled.length, chosenSlots, freeFor])
+  const plansLoading = tickedStores.some((st) => st.id !== storeId && plans[st.id]?.loading)
+  const jobStores = new Set(jobs.map((j) => j.storeId)).size
+
+  const canConfirm = COPY_ENABLED && jobs.length > 0 && !copying && !plansLoading
   const done = entries.length > 0 && !copying
 
   return (
@@ -1487,6 +1715,54 @@ function CopySheet({
             </div>
           )}
 
+          {/* ------------------- 0. choose the stores ------------------- */}
+          {shopeeStores.length > 1 && (
+            <div className="mt-3">
+              <p className="mb-1.5 text-xs font-medium text-[#1F2937]">{t('flashDeals.copy.storesHeading')}</p>
+              <div className="rounded-xl border border-[#E8E6E1] bg-white">
+                {shopeeStores.map((st) => {
+                  const own = st.id === storeId
+                  const plan = plans[st.id]
+                  return (
+                    <label
+                      key={st.id}
+                      className={cn(
+                        'flex items-center gap-2.5 border-b border-[#ECECEC] px-3 py-3 last:border-b-0',
+                        copying ? 'opacity-60' : 'cursor-pointer active:bg-[#F3F4F6]'
+                      )}
+                    >
+                      <input
+                        type="checkbox"
+                        checked={targets.has(st.id)}
+                        disabled={copying}
+                        onChange={(e) => toggleTarget(st.id, e.target.checked)}
+                        className="h-5 w-5 shrink-0 rounded border-[#E8E6E1] accent-[#2563EB]"
+                      />
+                      <span className="min-w-0 flex-1 truncate text-xs text-[#1F2937]">{st.shop_name}</span>
+                      <span className="shrink-0 text-[10px] text-gray-500">
+                        {own
+                          ? t('flashDeals.copy.thisStore')
+                          : !targets.has(st.id)
+                            ? ''
+                            : plan?.loading
+                              ? t('flashDeals.copy.planLoading')
+                              : plan?.error
+                                ? t('flashDeals.copy.planErrorShort')
+                                : plan?.data
+                                  ? t('flashDeals.copy.planShort', {
+                                      ready: plan.data.counts.variantsReady,
+                                      total: plan.data.counts.variants,
+                                    })
+                                  : ''}
+                      </span>
+                    </label>
+                  )
+                })}
+              </div>
+              <p className="mt-1 text-[10px] leading-snug text-gray-500">{t('flashDeals.copy.storesNote')}</p>
+            </div>
+          )}
+
           {/* ------------------- 1. choose the slots ------------------- */}
           <div className="mt-3">
             {slotsError ? (
@@ -1502,6 +1778,7 @@ function CopySheet({
                       if (result.error) {
                         setSlotsError(result.error.message || t('flashDeals.copy.loadSlotsError'))
                       } else {
+                        setTakenByStore(result.taken)
                         setSlots(result.slots)
                       }
                     })
@@ -1581,13 +1858,28 @@ function CopySheet({
               </p>
               <div className="space-y-2">
                 {entries.map((e) => (
-                  <CopySlotResult key={e.timeslotId} entry={e} tickMs={tickMs} />
+                  <CopySlotResult key={e.key} entry={e} tickMs={tickMs} />
                 ))}
               </div>
             </div>
           )}
 
+          {/* ------------- other stores: what maps, what doesn't ------------- */}
+          {tickedStores
+            .filter((st) => st.id !== storeId)
+            .map((st) => (
+              <StorePlan
+                key={st.id}
+                store={st}
+                plan={plans[st.id]}
+                slotCount={chosenSlots.filter((sl) => freeFor(st.id, String(sl.timeslot_id))).length}
+                chosenCount={chosenSlots.length}
+                onRetry={() => loadPlan(st.id)}
+              />
+            ))}
+
           {/* -------------------- what would be copied -------------------- */}
+          {targets.has(storeId) && (
           <div className="mt-4">
             <p className="mb-1.5 text-xs font-medium text-[#1F2937]">
               {t(done ? 'flashDeals.copy.copiedSummary' : 'flashDeals.copy.willCopySummary', {
@@ -1633,6 +1925,7 @@ function CopySheet({
               </div>
             )}
           </div>
+          )}
 
         </div>
 
@@ -1657,7 +1950,7 @@ function CopySheet({
             <button
               type="button"
               disabled={!canConfirm}
-              onClick={() => onConfirm(sale, chosenSlots)}
+              onClick={() => onConfirm(sale, jobs)}
               title={COPY_ENABLED ? undefined : t(COPY_DISABLED_HINT_KEY)}
               className={cn(
                 'flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-colors',
@@ -1669,9 +1962,15 @@ function CopySheet({
               <Check className="h-4 w-4 shrink-0" />
               {!COPY_ENABLED
                 ? t('flashDeals.copy.copyDisabled')
-                : chosenSlots.length === 0
-                  ? t('flashDeals.copy.chooseSlotFirst')
-                  : t('flashDeals.copy.createDeals', { count: chosenSlots.length })}
+                : targets.size === 0
+                  ? t('flashDeals.copy.chooseStoreFirst')
+                  : chosenSlots.length === 0
+                    ? t('flashDeals.copy.chooseSlotFirst')
+                    : plansLoading
+                      ? t('flashDeals.copy.planLoading')
+                      : jobStores > 1
+                        ? t('flashDeals.copy.createDealsStores', { count: jobs.length, stores: jobStores })
+                        : t('flashDeals.copy.createDeals', { count: jobs.length })}
             </button>
           )}
           {copying && (
@@ -1686,8 +1985,9 @@ function CopySheet({
         key={pickerSeq}
         open={pickerOpen}
         onOpenChange={setPickerOpen}
-        slots={slots}
-        consumedSlotIds={consumedSlotIds}
+        slots={slots === null ? null : pickerSlots}
+        consumedSlotIds={consumedAll}
+        slotNotes={slotNotes}
         selected={chosen}
         nowMs={nowMs}
         onConfirm={(ids) => {
@@ -1716,7 +2016,11 @@ export default function FlashDeals() {
   // lands there after the next sync. Without this, reopening the picker offers
   // a just-filled slot as free and a second copy would create a DUPLICATE
   // session on Shopee that nothing server-side can catch.
+  // Keyed `${storeId}:${timeslotId}` — a slot filled in one store is still
+  // free in the others.
   const [consumedSlotIds, setConsumedSlotIds] = useState(() => new Set())
+  // Shopee stores, for "copy to these stores" on the copy screen.
+  const [shopeeStores, setShopeeStores] = useState([])
   const copyStopRef = useRef(false)
   // 1s clock, live only during a batch, so per-slot wait countdowns tick
   // without making the whole page re-render every second the rest of the time.
@@ -1905,6 +2209,23 @@ export default function FlashDeals() {
     fetchRenewState()
   }, [fetchAll, fetchRenewState])
 
+  useEffect(() => {
+    let cancelled = false
+    supabase
+      .from('stores')
+      .select('id, shop_name, is_active')
+      .eq('platform', 'shopee')
+      .order('shop_name', { ascending: true })
+      .then(({ data, error }) => {
+        if (cancelled) return
+        if (error) return console.error('[flash-deals] stores load failed', error)
+        setShopeeStores((data ?? []).filter((st) => st.is_active !== false))
+      })
+    return () => {
+      cancelled = true
+    }
+  }, [])
+
   // The cron writes sessions created elsewhere (Seller Centre, BigSeller) every
   // ~10 min. Without this the page showed only what existed when it mounted —
   // and the installed app resumes from the background without remounting.
@@ -2016,8 +2337,8 @@ export default function FlashDeals() {
     }
   }, [t])
 
-  const patchEntry = useCallback((timeslotId, next) => {
-    setCopyEntries((prev) => prev.map((e) => (e.timeslotId === timeslotId ? { ...e, ...next } : e)))
+  const patchEntry = useCallback((key, next) => {
+    setCopyEntries((prev) => prev.map((e) => (e.key === key ? { ...e, ...next } : e)))
   }, [])
 
   /**
@@ -2031,8 +2352,9 @@ export default function FlashDeals() {
    * that never counted.
    */
   const copyOneSlot = useCallback(
-    async (sale, slot, accessToken, submissions) => {
-      const id = String(slot.timeslot_id)
+    async (sale, job, accessToken, submissions) => {
+      const { slot } = job
+      const id = `${job.storeId}:${slot.timeslot_id}`
       let rateRetries = 0
       let lockWaited = 0
 
@@ -2057,7 +2379,11 @@ export default function FlashDeals() {
               Authorization: `Bearer ${accessToken}`,
               'Content-Type': 'application/json',
             },
-            body: JSON.stringify({ source_row_id: sale.id, timeslot_id: slot.timeslot_id }),
+            body: JSON.stringify({
+              source_row_id: sale.id,
+              timeslot_id: slot.timeslot_id,
+              ...(job.pairs ? { target_store_id: job.storeId, pairs: job.pairs } : {}),
+            }),
           })
           submissions.push(Date.now())
           data = await res.json()
@@ -2128,15 +2454,16 @@ export default function FlashDeals() {
    * both disabled — but written so flipping the two flags is the only step.
    */
   const handleCopyBatch = useCallback(
-    async (sale, slots) => {
-      if (!COPY_ENABLED || !sale || slots.length === 0) return
-
+    async (sale, jobs) => {
+      if (!COPY_ENABLED || !sale || jobs.length === 0) return
       copyStopRef.current = false
       setTickMs(Date.now())
+      const multi = new Set(jobs.map((j) => j.storeId)).size > 1 || jobs.some((j) => j.storeId !== sale.store_id)
       setCopyEntries(
-        slots.map((s) => ({
-          timeslotId: String(s.timeslot_id),
-          label: slotLabel(s),
+        jobs.map((j) => ({
+          key: `${j.storeId}:${j.slot.timeslot_id}`,
+          timeslotId: String(j.slot.timeslot_id),
+          label: multi ? `${j.storeName} · ${slotLabel(j.slot)}` : slotLabel(j.slot),
           state: 'queued',
           waitReason: null,
           waitUntil: null,
@@ -2157,35 +2484,42 @@ export default function FlashDeals() {
           return
         }
 
-        const submissions = []
         const consumed = []
         const tally = { success: 0, partial: 0, unverified: 0, failed: 0, skipped: 0 }
 
-        for (const slot of slots) {
-          const id = String(slot.timeslot_id)
-
-          if (copyStopRef.current) {
-            patchEntry(id, { state: 'skipped' })
-            tally.skipped += 1
-            continue
-          }
-
-          const patch = await copyOneSlot(sale, slot, session.access_token, submissions)
-          patchEntry(id, patch)
-
-          if (patch.state === 'skipped') {
-            tally.skipped += 1
-            continue
-          }
-
-          const status = patch.result?.status
-          if (status) tally[status] += 1
-          else tally.failed += 1
-
-          // A slot is spent if a session exists on it OR if we simply don't
-          // know — offering an unknown slot again invites a duplicate.
-          if (patch.result?.flashSaleId || patch.uncertain) consumed.push(id)
+        // Each store has its own rate window and lock on the server, so the
+        // stores run side by side; within a store, slots go one at a time,
+        // soonest first (jobs arrive in slot order per store).
+        const byStore = new Map()
+        for (const j of jobs) {
+          if (!byStore.has(j.storeId)) byStore.set(j.storeId, [])
+          byStore.get(j.storeId).push(j)
         }
+        await Promise.all(
+          [...byStore.values()].map(async (storeJobs) => {
+            const submissions = []
+            for (const job of storeJobs) {
+              const key = `${job.storeId}:${job.slot.timeslot_id}`
+              if (copyStopRef.current) {
+                patchEntry(key, { state: 'skipped' })
+                tally.skipped += 1
+                continue
+              }
+              const patch = await copyOneSlot(sale, job, session.access_token, submissions)
+              patchEntry(key, patch)
+              if (patch.state === 'skipped') {
+                tally.skipped += 1
+                continue
+              }
+              const status = patch.result?.status
+              if (status) tally[status] += 1
+              else tally.failed += 1
+              // A slot is spent if a session exists on it OR if we simply don't
+              // know — offering an unknown slot again invites a duplicate.
+              if (patch.result?.flashSaleId || patch.uncertain) consumed.push(key)
+            }
+          })
+        )
 
         if (consumed.length > 0) {
           setConsumedSlotIds((prev) => new Set([...prev, ...consumed]))
@@ -2200,13 +2534,11 @@ export default function FlashDeals() {
           tally.failed && t('flashDeals.tally.failed', { count: tally.failed }),
           tally.skipped && t('flashDeals.tally.skipped', { count: tally.skipped }),
         ].filter(Boolean)
-
-        if (tally.success === slots.length) {
+        if (tally.success === jobs.length) {
           toast.success(t('flashDeals.tally.allCopied', { count: tally.success }))
         } else {
           toast.error(t('flashDeals.tally.mixed', { parts: parts.join(t('flashDeals.tally.join')) }))
         }
-
         if (tally.success + tally.partial + tally.unverified > 0) fetchAll({ quiet: true })
       } catch (err) {
         console.error('[flash-deals] copy batch failed', err)
@@ -2508,6 +2840,7 @@ export default function FlashDeals() {
       <CopySheet
         open={!!copySale}
         sale={copySale}
+        stores={shopeeStores}
         items={copySale ? itemsBySale[copySale.id] : []}
         itemsLoading={loadingItemsFor === copySaleId}
         onClose={() => setCopySaleId(null)}
