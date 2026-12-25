@@ -62,12 +62,24 @@ function productSkus(p) {
   return set
 }
 
+// Option text with spaces dropped, so "1 pcs" = "1pcs" and "Blue  Big" = "bluebig".
+function squash(s) {
+  return normText(s).replace(/ /g, '')
+}
+
+// Same option values in any order: "Red / Big" = "Big / Red".
 function optionKey(v) {
   return (v.options ?? [])
-    .map(normText)
+    .map(squash)
     .filter(Boolean)
     .sort()
     .join('|')
+}
+
+// All option text run together, in its own order: matches a store that writes
+// two Shopee options as one, e.g. "Red-1pcs" for "Red" + "1 pcs".
+function flatKey(v) {
+  return squash((v.options ?? []).join(' ') || v.name || '')
 }
 
 function isPlain(product) {
@@ -92,11 +104,14 @@ export function compareVariants(master, target) {
 
   const bySku = new Map()
   const byKey = new Map()
+  const byFlat = new Map()
   tVariants.forEach((v, i) => {
     const s = normSku(v.sku)
     if (s && !bySku.has(s)) bySku.set(s, i)
     const k = optionKey(v)
     if (k && !byKey.has(k)) byKey.set(k, i)
+    const f = flatKey(v)
+    if (f && !byFlat.has(f)) byFlat.set(f, i)
   })
 
   for (const mv of master.variants ?? []) {
@@ -106,6 +121,10 @@ export function compareVariants(master, target) {
     if (hit == null) {
       const k = optionKey(mv)
       if (k && byKey.has(k)) hit = byKey.get(k)
+    }
+    if (hit == null) {
+      const f = flatKey(mv)
+      if (f && byFlat.has(f)) hit = byFlat.get(f)
     }
     if (hit == null && mv.name) {
       let best = -1

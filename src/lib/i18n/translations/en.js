@@ -1305,6 +1305,13 @@ export default {
     none: 'None',
     copy: 'Copy list',
     copied: 'List copied',
+    missingHere: 'Missing here ({{count}}):',
+    listedHere: 'This store has {{count}}:',
+    noVariantsHere: 'No variants read for this listing.',
+    noName: '(no name)',
+    showAll: 'Show all {{count}}',
+    showLess: 'Show less',
+    variantCounts: 'Variants: Shopee {{shopee}} · here {{here}}',
     copyFailed: 'Could not copy the list',
   },
 }

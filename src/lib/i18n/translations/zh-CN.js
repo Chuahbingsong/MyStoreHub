@@ -1230,6 +1230,13 @@ export default {
     none: '无',
     copy: '复制列表',
     copied: '已复制列表',
+    missingHere: '此店缺少（{{count}}）：',
+    listedHere: '此店现有 {{count}} 个：',
+    noVariantsHere: '未读取到此商品的规格。',
+    noName: '（无名称）',
+    showAll: '显示全部 {{count}} 个',
+    showLess: '收起',
+    variantCounts: '规格：Shopee {{shopee}} 个 · 此店 {{here}} 个',
     copyFailed: '无法复制列表',
   },
 }

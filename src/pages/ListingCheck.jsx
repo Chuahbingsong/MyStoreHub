@@ -85,6 +85,32 @@ function ProductLine({ product, sub, children }) {
   )
 }
 
+// What the target listing itself has, so a "missing" variant can be checked
+// by eye against how this store names it.
+function TargetVariants({ variants }) {
+  const { t } = useTranslation()
+  const [all, setAll] = useState(false)
+  const SHOW = 12
+  const list = all ? variants : variants.slice(0, SHOW)
+  return (
+    <div className="mt-1.5 rounded-md bg-[#F9FAFB] px-2 py-1.5">
+      <p className="text-[11px] font-medium text-[#6B7280]">{t('listingCheck.listedHere', { count: variants.length })}</p>
+      {variants.length === 0 ? (
+        <p className="text-[11px] text-[#9CA3AF]">{t('listingCheck.noVariantsHere')}</p>
+      ) : (
+        <p className="text-[11px] text-[#6B7280]">
+          {list.map((v) => v.name || (v.sku ? `SKU ${v.sku}` : t('listingCheck.noName'))).join(' · ')}
+          {variants.length > SHOW && (
+            <button type="button" className="ml-1 text-[#EE4D2D]" onClick={() => setAll((a) => !a)}>
+              {all ? t('listingCheck.showLess') : t('listingCheck.showAll', { count: variants.length })}
+            </button>
+          )}
+        </p>
+      )}
+    </div>
+  )
+}
+
 function variantSummary(t, product) {
   const vs = product.variants ?? []
   const named = vs.filter((v) => v.name)
@@ -210,7 +236,10 @@ export function TargetCard({ target, master }) {
             {tab === 'missingVariants' &&
               result.missingVariants.map((x) => (
                 <ProductLine key={x.master.id} product={x.master} sub={t('listingCheck.onTarget', { title: x.target.title })}>
-                  <ul className="mt-1 space-y-0.5">
+                  <p className="mt-1 text-[11px] font-medium text-[#1F2937]">
+                    {t('listingCheck.missingHere', { count: x.missingVariants.length })}
+                  </p>
+                  <ul className="space-y-0.5">
                     {x.missingVariants.map((v) => (
                       <li key={v.id} className="text-[11px] text-[#EE4D2D]">
                         + {v.name || skuText(v) || v.id}
@@ -218,6 +247,7 @@ export function TargetCard({ target, master }) {
                       </li>
                     ))}
                   </ul>
+                  <TargetVariants variants={x.target.variants ?? []} />
                 </ProductLine>
               ))}
             {tab === 'notOnMaster' &&
@@ -232,7 +262,14 @@ export function TargetCard({ target, master }) {
                       ? t('listingCheck.bySku', { title: x.target.title })
                       : t('listingCheck.byName', { title: x.target.title, score: Math.round(x.score * 100) })
                   }
-                />
+                >
+                  <p className="text-[11px] text-[#9CA3AF]">
+                    {t('listingCheck.variantCounts', {
+                      shopee: (x.master.variants ?? []).length,
+                      here: (x.target.variants ?? []).length,
+                    })}
+                  </p>
+                </ProductLine>
               ))}
           </ul>
           {((tab === 'missingProducts' && result.missingProducts.length === 0) ||

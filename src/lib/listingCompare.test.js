@@ -72,3 +72,19 @@ test('target products nobody matched are listed as not on master', () => {
     ['t2']
   )
 })
+
+test('options match ignoring spaces, and as one combined option', () => {
+  const master = p('s1', 'Lightsaber', [
+    v('m1', null, ['Premium Pink', '1 pcs']),
+    v('m2', null, ['Upgrade Blue', '2 pcs']),
+    v('m3', null, ['Red', '2 pcs']),
+  ])
+  const target = p('t1', 'Lightsaber', [
+    v('k1', null, ['Premium Pink', '1pcs']),
+    v('k2', null, ['Upgrade Blue 2pcs']),
+  ])
+  assert.deepEqual(
+    compareVariants(master, target).missing.map((x) => x.id),
+    ['m3']
+  )
+})
