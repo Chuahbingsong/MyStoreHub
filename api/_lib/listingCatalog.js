@@ -9,6 +9,7 @@ import {
   loadShopCredentials as loadTikTokShop,
 } from './tiktok.js';
 import { shopeeGet, lazadaGet, mapLimit, nowUnix, num } from './promotions.js';
+import { rateLimitWaitMs } from './lazadaRateLimit.js';
 
 // Listing check: reads one store's whole product catalogue LIVE from its
 // platform (nothing stored, no migration) and returns it in one shape, so the
@@ -173,6 +174,24 @@ export function lazadaProduct(p) {
   };
 }
 
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+// Lazada answers ApiCallLimit ("ban will last 1 seconds") when pages come too
+// fast. Wait the ban out and ask again, a few times, within the time budget.
+async function lazadaGetPatient(host, path, token, params, deadline) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await lazadaGet(host, path, token, params);
+    } catch (err) {
+      if (!/ApiCallLimit/.test(err.message) || attempt >= 4) throw err;
+      const wait = rateLimitWaitMs(err.message) ?? 1500;
+      if (Date.now() + wait >= deadline) throw err;
+      console.warn(`[listing-check] lazada ${path} rate-limited, retry ${attempt + 1} in ${wait}ms`);
+      await sleep(wait);
+    }
+  }
+}
+
 async function lazadaCatalog(store, deadline) {
   const { sellerId, country } = await loadLazadaShop(store);
   const host = COUNTRY_GATEWAYS[country];
@@ -185,7 +204,8 @@ async function lazadaCatalog(store, deadline) {
   // filter=all covers live, inactive and pending listings, so a product that
   // exists but is switched off isn't reported as missing (and re-added).
   while (Date.now() < deadline && products.length < MAX_PRODUCTS) {
-    const body = await lazadaGet(host, '/products/get', token, { filter: 'all', offset, limit: 50 });
+    if (offset > 0) await sleep(300);
+    const body = await lazadaGetPatient(host, '/products/get', token, { filter: 'all', offset, limit: 50 }, deadline);
     const list = body.data?.products ?? [];
     total = num(body.data?.total_products) ?? total;
     products.push(...list.map(lazadaProduct));

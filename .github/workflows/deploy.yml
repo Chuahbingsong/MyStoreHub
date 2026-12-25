@@ -6,6 +6,7 @@
 #                        Any other branch is refused.
 #   target = preview     Deploys the chosen branch to its own preview link, so a
 #                        change can be tried (on a phone too) BEFORE it is merged.
+#                        The newest preview is also at mystorehub-preview.vercel.app.
 #                        Production is not touched. The preview uses the same
 #                        Supabase and shop connections as production, so it shows
 #                        live data and its buttons act on the real shops.
@@ -113,7 +114,9 @@ jobs:
           vercel env pull .vercel/prod-env --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
           grep -v -E '^(VERCEL|VITE_API_BASE_URL=|TURBO_|NX_)' .vercel/prod-env > .vercel/.env.preview.local || true
           rm -f .vercel/prod-env
-          echo "Env names used: $(cut -d= -f1 .vercel/.env.preview.local | tr '\n' ' ')"
+          echo "Env names used: $(grep -v '^#' .vercel/.env.preview.local | cut -d= -f1 | tr '\n' ' ')"
+          echo "Names set on the project's own Preview environment:"
+          vercel env ls --environment=preview --token=${{ secrets.VERCEL_TOKEN }} 2>/dev/null | awk '/^ *[A-Z][A-Z0-9_]+ /{print $1}' | tr '\n' ' ' || true
 
       - name: Build preview
         if: env.TARGET == 'preview'
@@ -128,9 +131,20 @@ jobs:
             const { parseEnv } = require("node:util");
             const fs = require("node:fs");
             const env = parseEnv(fs.readFileSync(".vercel/.env.preview.local", "utf8"));
-            for (const [k, v] of Object.entries(env)) process.stdout.write(`--env\0${k}=${v}\0`);
+            const empty = [];
+            for (const [k, v] of Object.entries(env)) {
+              if (v === "" || v === "[SENSITIVE]") { empty.push(k); continue; }
+              process.stdout.write(`--env\0${k}=${v}\0`);
+            }
+            if (empty.length) console.error(`::warning::Not readable from production (Vercel Sensitive), so the preview uses the value set on its own Preview environment, if any, for: ${empty.join(", ")}`);
           ')
           url=$(vercel deploy --prebuilt "${args[@]}" --token=${{ secrets.VERCEL_TOKEN }})
           echo "Preview: $url"
+          # One fixed address for every preview, so the app sign-in (kept per
+          # web address) only has to be done once, on PC and phone.
+          if vercel alias set "$url" mystorehub-preview.vercel.app --token=${{ secrets.VERCEL_TOKEN }}; then
+            url="https://mystorehub-preview.vercel.app"
+            echo "Preview also at: $url"
+          fi
           echo "### Preview of $BRANCH (production not touched)" >> "$GITHUB_STEP_SUMMARY"
           echo "$url" >> "$GITHUB_STEP_SUMMARY"

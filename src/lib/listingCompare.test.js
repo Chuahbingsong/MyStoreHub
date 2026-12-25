@@ -72,3 +72,53 @@ test('target products nobody matched are listed as not on master', () => {
     ['t2']
   )
 })
+
+test('options match ignoring spaces, and as one combined option', () => {
+  const master = p('s1', 'Lightsaber', [
+    v('m1', null, ['Premium Pink', '1 pcs']),
+    v('m2', null, ['Upgrade Blue', '2 pcs']),
+    v('m3', null, ['Red', '2 pcs']),
+  ])
+  const target = p('t1', 'Lightsaber', [
+    v('k1', null, ['Premium Pink', '1pcs']),
+    v('k2', null, ['Upgrade Blue 2pcs']),
+  ])
+  assert.deepEqual(
+    compareVariants(master, target).missing.map((x) => x.id),
+    ['m3']
+  )
+})
+
+test('word order, size notes and an extra tier still match; numbered colours do not', () => {
+  const master = p('s1', 'Mixed', [
+    v('m1', null, ['Rotate Gold']),
+    v('m2', null, ['Pink Melody', 'BathTowel']),
+    v('m3', null, ['Combo 5']),
+    v('m4', null, ['6 (Pink)']),
+  ])
+  const target = p('t1', 'Mixed', [
+    v('k1', null, ['Gold Rotate']),
+    v('k2', null, ['Pink Melody', 'Bath Towel (140 x 70 cm)']),
+    v('k3', null, ['Gold', 'Combo 5']),
+    v('k4', null, ['6 (Yellow key chain)']),
+  ])
+  assert.deepEqual(
+    compareVariants(master, target).missing.map((x) => x.id),
+    ['m4']
+  )
+})
+
+test('one variant against a plain listing counts as listed', () => {
+  const master = p('s1', 'Carrot Knife', [v('m1', null, ['Wood Ninja'])])
+  const target = p('t1', 'Carrot Knife', [v('k1', null)])
+  assert.equal(compareVariants(master, target).missing.length, 0)
+})
+
+test('options in another order with size notes still match', () => {
+  const master = p('s1', 'Towel', [v('m1', null, ['White Melody', 'BathTowel']), v('m2', null, ['White Melody', 'Set 1 (2 Towel)'])])
+  const target = p('t1', 'Towel', [v('k1', null, ['Bath Towel(70x140cm)', 'White Melody']), v('k2', null, ['Set', 'Pink Melody'])])
+  assert.deepEqual(
+    compareVariants(master, target).missing.map((x) => x.id),
+    ['m2']
+  )
+})
