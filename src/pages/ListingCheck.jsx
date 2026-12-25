@@ -58,13 +58,31 @@ function PlatformBadge({ platform }) {
   )
 }
 
-function Thumb({ src }) {
-  return src ? (
-    <img src={src} alt="" className="h-10 w-10 shrink-0 rounded-md object-cover" loading="lazy" />
-  ) : (
-    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-md bg-[#F3F4F6]">
-      <Package className="h-4 w-4 text-gray-400" />
-    </span>
+// Tap a photo to see it big.
+function Thumb({ src, size = 'h-14 w-14' }) {
+  const [open, setOpen] = useState(false)
+  if (!src) {
+    return (
+      <span className={cn('flex shrink-0 items-center justify-center rounded-md bg-[#F3F4F6]', size)}>
+        <Package className="h-4 w-4 text-gray-400" />
+      </span>
+    )
+  }
+  return (
+    <>
+      <button type="button" onClick={() => setOpen(true)} className="shrink-0" aria-label="Photo">
+        <img src={src} alt="" className={cn('rounded-md object-cover', size)} loading="lazy" />
+      </button>
+      {open && (
+        <div
+          className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+          onClick={() => setOpen(false)}
+          role="presentation"
+        >
+          <img src={src} alt="" className="max-h-full max-w-full rounded-lg" />
+        </div>
+      )}
+    </>
   )
 }
 
@@ -72,9 +90,18 @@ function skuText(v) {
   return v?.sku ? `SKU ${v.sku}` : null
 }
 
-function ProductLine({ product, sub, children }) {
+function ProductLine({ product, sub, children, picked, onPick }) {
   return (
-    <li className="flex gap-2 py-2">
+    <li className={cn('flex gap-2 py-2', picked && 'bg-[#FFF7F4]')}>
+      {onPick && (
+        <input
+          type="checkbox"
+          checked={Boolean(picked)}
+          onChange={onPick}
+          className="mt-4 h-5 w-5 shrink-0 accent-[#EE4D2D]"
+          aria-label={product.title}
+        />
+      )}
       <Thumb src={product.image} />
       <div className="min-w-0 flex-1">
         <p className="line-clamp-2 text-xs font-medium text-[#1F2937]">{product.title || `#${product.id}`}</p>
@@ -83,6 +110,32 @@ function ProductLine({ product, sub, children }) {
       </div>
     </li>
   )
+}
+
+// The seller's picks of what to add to each target store, kept in this
+// browser only for now (nothing is sent anywhere). Keys: "p:<shopee item id>"
+// for a whole product, "v:<shopee item id>" for a product's missing variants.
+const PICKS_KEY = 'mystorehub-listing-picks'
+
+function usePicks(targetStoreId) {
+  const [picks, setPicks] = useState(() => {
+    try {
+      return new Set(JSON.parse(localStorage.getItem(`${PICKS_KEY}:${targetStoreId}`) || '[]'))
+    } catch {
+      return new Set()
+    }
+  })
+  const save = (next) => {
+    setPicks(next)
+    localStorage.setItem(`${PICKS_KEY}:${targetStoreId}`, JSON.stringify([...next]))
+  }
+  const toggle = (key) => {
+    const next = new Set(picks)
+    if (next.has(key)) next.delete(key)
+    else next.add(key)
+    save(next)
+  }
+  return { picks, toggle, clear: () => save(new Set()) }
 }
 
 // What the target listing itself has, so a "missing" variant can be checked
@@ -141,6 +194,7 @@ function listAsText(t, tab, result, targetName) {
 export function TargetCard({ target, master }) {
   const { t } = useTranslation()
   const [tab, setTab] = useState('missingProducts')
+  const { picks, toggle, clear } = usePicks(target.storeId)
 
   const result = useMemo(
     () => (master?.products && target.products ? compareCatalogs(master.products, target.products) : null),
@@ -219,23 +273,58 @@ export function TargetCard({ target, master }) {
             </Button>
           </div>
 
+          {(tab === 'missingProducts' || tab === 'missingVariants') && (
+            <div className="mt-1 flex items-center justify-between rounded-lg bg-[#F9FAFB] px-2 py-1.5">
+              <p className="text-[11px] text-[#6B7280]">
+                {t('listingCheck.pickHint', { name: target.shopName })}
+                {(() => {
+                  const keys = [...picks].filter((k) =>
+                    k.startsWith('p:')
+                      ? result.missingProducts.some((x) => `p:${x.master.id}` === k)
+                      : result.missingVariants.some((x) => `v:${x.master.id}` === k)
+                  )
+                  return keys.length ? ` ${t('listingCheck.picked', { count: keys.length })}` : ''
+                })()}
+              </p>
+              {picks.size > 0 && (
+                <button type="button" className="text-[11px] text-[#EE4D2D]" onClick={clear}>
+                  {t('listingCheck.clearPicks')}
+                </button>
+              )}
+            </div>
+          )}
           <ul className="divide-y divide-[#F3F4F6]">
             {tab === 'missingProducts' &&
               result.missingProducts.map(({ master: m, possible }) => (
-                <ProductLine key={m.id} product={m} sub={variantSummary(t, m)}>
+                <ProductLine
+                  key={m.id}
+                  product={m}
+                  sub={variantSummary(t, m)}
+                  picked={picks.has(`p:${m.id}`)}
+                  onPick={() => toggle(`p:${m.id}`)}
+                >
                   {possible && (
-                    <p className="mt-0.5 text-[11px] text-amber-700">
-                      {t('listingCheck.possible', {
-                        title: possible.target.title,
-                        score: Math.round(possible.score * 100),
-                      })}
-                    </p>
+                    <div className="mt-1 flex items-start gap-2 rounded-md bg-amber-50 px-2 py-1.5">
+                      <Thumb src={possible.target.image} size="h-10 w-10" />
+                      <p className="text-[11px] text-amber-800">
+                        {t('listingCheck.possible', {
+                          title: possible.target.title,
+                          score: Math.round(possible.score * 100),
+                        })}
+                      </p>
+                    </div>
                   )}
                 </ProductLine>
               ))}
             {tab === 'missingVariants' &&
               result.missingVariants.map((x) => (
-                <ProductLine key={x.master.id} product={x.master} sub={t('listingCheck.onTarget', { title: x.target.title })}>
+                <ProductLine
+                  key={x.master.id}
+                  product={x.master}
+                  sub={t('listingCheck.onTarget', { title: x.target.title })}
+                  picked={picks.has(`v:${x.master.id}`)}
+                  onPick={() => toggle(`v:${x.master.id}`)}
+                >
                   <p className="mt-1 text-[11px] font-medium text-[#1F2937]">
                     {t('listingCheck.missingHere', { count: x.missingVariants.length })}
                   </p>

@@ -1312,6 +1312,10 @@ export default {
     showAll: 'Show all {{count}}',
     showLess: 'Show less',
     variantCounts: 'Variants: Shopee {{shopee}} · here {{here}}',
+    pickHint: 'Tick what to add to {{name}}. Your picks stay on this device; nothing is uploaded yet.',
+    picked_one: '{{count}} picked.',
+    picked_other: '{{count}} picked.',
+    clearPicks: 'Clear picks',
     copyFailed: 'Could not copy the list',
   },
 }

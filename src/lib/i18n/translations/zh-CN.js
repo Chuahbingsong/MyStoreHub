@@ -1237,6 +1237,10 @@ export default {
     showAll: '显示全部 {{count}} 个',
     showLess: '收起',
     variantCounts: '规格：Shopee {{shopee}} 个 · 此店 {{here}} 个',
+    pickHint: '勾选要添加到 {{name}} 的商品。勾选只保存在本设备，暂不上传。',
+    picked_one: '已选 {{count}} 个。',
+    picked_other: '已选 {{count}} 个。',
+    clearPicks: '清除勾选',
     copyFailed: '无法复制列表',
   },
 }
