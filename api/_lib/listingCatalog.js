@@ -166,6 +166,7 @@ export function lazadaProduct(p) {
   });
   return {
     id: String(p.item_id),
+    categoryId: p.primary_category != null ? String(p.primary_category) : null,
     title: p.attributes?.name ?? '',
     sku: null,
     status: p.status ?? skus[0]?.Status ?? null,
@@ -246,6 +247,15 @@ export function tiktokProduct(p) {
   const skus = p.skus ?? [];
   return {
     id: String(p.id),
+    categoryId: (() => {
+      const chain = p.category_chains ?? [];
+      const leaf = chain.find((c) => c.is_leaf) ?? chain[chain.length - 1];
+      return leaf?.id != null ? String(leaf.id) : null;
+    })(),
+    categoryName: (() => {
+      const chain = p.category_chains ?? [];
+      return chain.length ? chain.map((c) => c.local_name ?? c.name).filter(Boolean).join(' > ') : null;
+    })(),
     title: p.title ?? '',
     sku: null,
     status: p.status ?? null,

@@ -39,7 +39,7 @@ import {
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
 import { loadCatalog } from './_lib/listingCatalog.js';
-import { prepareListing, uploadListing } from './_lib/listingUpload.js';
+import { prepareListing, uploadListing, categoryFields } from './_lib/listingUpload.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -1024,6 +1024,11 @@ async function handleListings(req, res) {
       const result = await uploadListing(store, req.body?.draft);
       console.log(`[listing-upload] ${store.platform} ${store.id} created ${result.productId} from Shopee ${req.body?.draft?.itemId}`);
       return res.status(200).json({ success: true, result });
+    }
+    // { op: 'category_fields', store_id: target, category_id } -> Lazada's required fields for it (reads only)
+    if (op === 'category_fields') {
+      const required = await categoryFields(store, req.body?.category_id);
+      return res.status(200).json({ success: true, required });
     }
     if (op) return res.status(400).json({ success: false, error: `Unknown op "${op}"` });
 

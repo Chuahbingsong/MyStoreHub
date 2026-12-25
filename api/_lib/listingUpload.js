@@ -176,6 +176,12 @@ const LAZADA_FILLED = new Set([
   'package_length', 'package_width', 'package_height', '__images__', 'special_price', 'package_content',
 ]);
 
+export async function categoryFields(targetStore, categoryId) {
+  if (targetStore.platform !== 'lazada' || !categoryId) return [];
+  const { host, token } = await lazadaContext(targetStore);
+  return lazadaRequired(host, token, String(categoryId), Date.now() + 20_000);
+}
+
 async function lazadaRequired(host, token, categoryId, deadline) {
   try {
     const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: categoryId, language_code: 'en_US' }, deadline);

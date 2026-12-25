@@ -6,6 +6,7 @@ import { supabase } from '@/lib/supabase'
 import { cn } from '@/lib/utils'
 import { useTranslation } from '@/lib/i18n/I18nContext'
 import { apiUrl, describeRequestError } from '@/lib/apiBase'
+import { similarity } from '@/lib/listingCompare'
 
 // Listing upload: the products ticked on the Listing check page, prepared for
 // one Lazada or TikTok store. Each product is read from Shopee and paired with
@@ -74,7 +75,7 @@ function Field({ label, children }) {
 
 const inputCls = 'mt-0.5 w-full rounded-md border border-[#E5E7EB] bg-white px-2 py-1.5 text-xs'
 
-function ProductCard({ item, settings, platform, onChange, onUpload }) {
+function ProductCard({ item, settings, platform, onChange, onUpload, categoryChoices, onCategory }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
   const d = item.draft
@@ -114,16 +115,35 @@ function ProductCard({ item, settings, platform, onChange, onUpload }) {
         </Field>
 
         <Field label={t('listingUpload.category')}>
-          <p className="text-[11px] text-[#1F2937]">
-            {d.category ? `${d.category.path || d.category.name}` : t('listingUpload.noSuggestion')}
-          </p>
-          <input
+          <select
             className={inputCls}
-            value={d.categoryId ?? ''}
-            placeholder={t('listingUpload.categoryId')}
-            onChange={(e) => set({ categoryId: e.target.value.trim() })}
+            value={categoryChoices.some((c) => c.id === d.categoryId) ? d.categoryId : d.categoryId ? '__other' : ''}
+            onChange={(e) => {
+              const v = e.target.value
+              if (v === '__other') set({ categoryId: '', customCategory: true })
+              else onCategory(v)
+            }}
             disabled={!!item.result}
-          />
+          >
+            <option value="">{t('listingUpload.choose')}</option>
+            {categoryChoices.map((c) => (
+              <option key={c.id} value={c.id}>
+                {c.label}
+              </option>
+            ))}
+            <option value="__other">{t('listingUpload.otherCategory')}</option>
+          </select>
+          {(d.customCategory || (d.categoryId && !categoryChoices.some((c) => c.id === d.categoryId))) && (
+            <input
+              className={inputCls}
+              value={d.categoryId ?? ''}
+              placeholder={t('listingUpload.categoryId')}
+              onChange={(e) => set({ categoryId: e.target.value.trim() })}
+              onBlur={(e) => e.target.value.trim() && onCategory(e.target.value.trim())}
+              disabled={!!item.result}
+            />
+          )}
+          {d.fieldsLoading && <p className="text-[11px] text-[#6B7280]">{t('listingUpload.loadingFields')}</p>}
         </Field>
 
         {(d.required ?? []).map((r) => (
@@ -191,7 +211,7 @@ function ProductCard({ item, settings, platform, onChange, onUpload }) {
           <Button
             size="sm"
             className="w-full gap-1.5"
-            disabled={item.uploading || !d.categoryId || missingRequired.length > 0}
+            disabled={item.uploading || !d.categoryId || d.fieldsLoading || missingRequired.length > 0}
             onClick={onUpload}
           >
             {item.uploading ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
@@ -266,6 +286,69 @@ export default function ListingUpload() {
   }, [targetId, masterId, t])
 
   const update = (id, patch) => setItems((cur) => cur.map((x) => (x.id === id ? { ...x, ...patch } : x)))
+  const updateDraft = (id, patch) =>
+    setItems((cur) => cur.map((x) => (x.id === id && x.draft ? { ...x, draft: { ...x.draft, ...patch } } : x)))
+
+  // The target store's own listings, read once: their categories are offered
+  // as "same category as <listing>", nearest name first.
+  const [storeProducts, setStoreProducts] = useState([])
+  useEffect(() => {
+    if (!targetId) return
+    post({ store_id: targetId })
+      .then((data) => setStoreProducts((data.products ?? []).filter((p) => p.categoryId)))
+      .catch((err) => console.error('[listing-upload] store products failed', err))
+  }, [targetId])
+
+  const choicesFor = (draft) => {
+    const seen = new Map()
+    if (draft?.category?.id) {
+      seen.set(draft.category.id, { id: draft.category.id, label: `${t('listingUpload.suggested')}: ${draft.category.path || draft.category.name}`, score: 2 })
+    }
+    for (const p of storeProducts) {
+      const score = similarity(draft?.title ?? '', p.title)
+      const cur = seen.get(p.categoryId)
+      if (!cur || (cur.score < 2 && score > cur.score)) {
+        const name = p.categoryName ? p.categoryName.split(' > ').slice(-1)[0] : null
+        seen.set(p.categoryId, {
+          id: p.categoryId,
+          label: `${name ? `${name} · ` : ''}${t('listingUpload.sameAs', { title: p.title.slice(0, 45) })}`,
+          score,
+        })
+      }
+    }
+    return [...seen.values()].sort((a, b) => b.score - a.score).slice(0, 15)
+  }
+
+  const loadFields = async (id, categoryId) => {
+    updateDraft(id, { categoryId, customCategory: false })
+    if (platform !== 'lazada' || !categoryId) return
+    updateDraft(id, { fieldsLoading: true })
+    try {
+      const { required } = await post({ op: 'category_fields', store_id: targetId, category_id: categoryId })
+      updateDraft(id, {
+        fieldsLoading: false,
+        required,
+        attributes: {},
+        skuAttributes: required.filter((r) => r.level === 'sku').map((r) => r.name),
+      })
+    } catch (err) {
+      console.error('[listing-upload] category fields failed', err)
+      updateDraft(id, { fieldsLoading: false })
+    }
+  }
+
+  // No platform suggestion: start from the category of the nearest-named
+  // listing already on this store, if one is reasonably close.
+  useEffect(() => {
+    if (storeProducts.length === 0) return
+    for (const x of items) {
+      if (!x.draft || x.draft.categoryId || x.draft.customCategory || x.draft.autoPicked) continue
+      const best = choicesFor(x.draft)[0]
+      updateDraft(x.id, { autoPicked: true })
+      if (best && best.score >= 0.35) loadFields(x.id, best.id)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [storeProducts, items])
 
   const uploadOne = async (id) => {
     const item = items.find((x) => x.id === id)
@@ -292,7 +375,7 @@ export default function ListingUpload() {
   const ready = useMemo(
     () =>
       items.filter(
-        (x) => x.draft && !x.result && x.draft.categoryId && !(x.draft.required ?? []).some((r) => !x.draft.attributes?.[r.name])
+        (x) => x.draft && !x.result && x.draft.categoryId && !x.draft.fieldsLoading && !(x.draft.required ?? []).some((r) => !x.draft.attributes?.[r.name])
       ),
     [items]
   )
@@ -348,6 +431,8 @@ export default function ListingUpload() {
             platform={platform}
             onChange={(draft) => update(item.id, { draft })}
             onUpload={() => setConfirm([item.id])}
+            categoryChoices={item.draft ? choicesFor(item.draft) : []}
+            onCategory={(categoryId) => loadFields(item.id, categoryId)}
           />
         ))}
 
