@@ -38,6 +38,7 @@ import {
   ordersUsingPromotion,
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
+import { loadCatalog } from './_lib/listingCatalog.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -92,9 +93,12 @@ function handler(req, res) {
   // Not TikTok-specific either: the Discounts & vouchers page (all platforms,
   // read-only). Same 12-function-cap reason.
   if (action === 'promotions') return handlePromotions(req, res);
+  // Not TikTok-specific: the Listing check page reads one store's catalogue
+  // (any platform, read-only). Same 12-function-cap reason.
+  if (action === 'listings') return handleListings(req, res);
 
   return res.status(400).json({
-    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push, promotions or webhook',
+    error: 'Unknown or missing action. Use ?action=auth, callback, sync, pack, print-awb, cancel-options, buyer-cancel, bigseller-ingest, bigseller-awb, test-push, promotions, listings or webhook',
   });
 }
 
@@ -964,5 +968,56 @@ async function handlePromotions(req, res) {
   } catch (err) {
     console.error('[promotions] failed', err);
     return res.status(500).json({ success: false, error: err?.message || 'Failed to load promotions' });
+  }
+}
+
+// POST /api/tiktok?action=listings  { store_id }
+// One store's whole product catalogue, read live from its platform, for the
+// Listing check page (the comparison itself runs in the browser, see
+// src/lib/listingCompare.js). Read only. The store is loaded by id AND the
+// signed-in user's id.
+async function handleListings(req, res) {
+  if (req.method !== 'POST') {
+    res.setHeader('Allow', 'POST');
+    return res.status(405).json({ success: false, error: 'Method not allowed' });
+  }
+
+  const authHeader = req.headers.authorization;
+  const token = authHeader?.startsWith('Bearer ') ? authHeader.slice(7) : null;
+  if (!token) return res.status(401).json({ success: false, error: 'Unauthorized' });
+
+  const {
+    data: { user },
+    error: authError,
+  } = await supabaseAdmin.auth.getUser(token);
+  if (authError || !user) {
+    console.error('[listing-check] auth verification failed', authError);
+    return res.status(401).json({ success: false, error: 'Unauthorized' });
+  }
+
+  const storeId = req.body?.store_id;
+  try {
+    const { data: store, error } = await supabaseAdmin
+      .from('stores')
+      .select('*')
+      .eq('id', storeId ?? '')
+      .eq('user_id', user.id)
+      .maybeSingle();
+    if (error) throw new Error(`Failed to load store: ${error.message}`);
+    if (!store) return res.status(404).json({ success: false, error: 'No matching store found' });
+
+    const catalog = await loadCatalog(store);
+    return res.status(200).json({
+      success: true,
+      storeId: store.id,
+      shopName: store.shop_name,
+      platform: store.platform,
+      ...catalog,
+      fetchedAt: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err.badInput) return res.status(400).json({ success: false, error: err.message });
+    console.error('[listing-check] failed', storeId, err);
+    return res.status(500).json({ success: false, error: err?.message || 'Failed to read products' });
   }
 }
