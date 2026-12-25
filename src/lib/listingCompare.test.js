@@ -113,3 +113,12 @@ test('one variant against a plain listing counts as listed', () => {
   const target = p('t1', 'Carrot Knife', [v('k1', null)])
   assert.equal(compareVariants(master, target).missing.length, 0)
 })
+
+test('options in another order with size notes still match', () => {
+  const master = p('s1', 'Towel', [v('m1', null, ['White Melody', 'BathTowel']), v('m2', null, ['White Melody', 'Set 1 (2 Towel)'])])
+  const target = p('t1', 'Towel', [v('k1', null, ['Bath Towel(70x140cm)', 'White Melody']), v('k2', null, ['Set', 'Pink Melody'])])
+  assert.deepEqual(
+    compareVariants(master, target).missing.map((x) => x.id),
+    ['m2']
+  )
+})

@@ -99,6 +99,12 @@ function bareKey(v) {
   return squash(optionTexts(v).join(' '))
 }
 
+// Each option without notes, in any order: "White Melody / BathTowel" =
+// "Bath Towel(70x140cm) / White Melody".
+function bareOptionKey(v) {
+  return optionTexts(v).map(squash).filter(Boolean).sort().join('|')
+}
+
 // Words in any order: "Rotate Gold" = "Gold Rotate".
 function wordSet(v) {
   return new Set(normText(optionTexts(v).join(' ')).split(' ').filter(Boolean))
@@ -131,6 +137,7 @@ export function compareVariants(master, target) {
   const byKey = new Map()
   const byFlat = new Map()
   const byBare = new Map()
+  const byBareOpts = new Map()
   const words = tVariants.map(wordSet)
   tVariants.forEach((v, i) => {
     const s = normSku(v.sku)
@@ -141,6 +148,8 @@ export function compareVariants(master, target) {
     if (f && !byFlat.has(f)) byFlat.set(f, i)
     const b = bareKey(v)
     if (b && !byBare.has(b)) byBare.set(b, i)
+    const bo = bareOptionKey(v)
+    if (bo && !byBareOpts.has(bo)) byBareOpts.set(bo, i)
   })
 
   for (const mv of master.variants ?? []) {
@@ -158,6 +167,10 @@ export function compareVariants(master, target) {
     if (hit == null) {
       const b = bareKey(mv)
       if (b && byBare.has(b)) hit = byBare.get(b)
+    }
+    if (hit == null) {
+      const bo = bareOptionKey(mv)
+      if (bo && byBareOpts.has(bo)) hit = byBareOpts.get(bo)
     }
     if (hit == null) {
       // Every word of the Shopee variant appears in one target variant: same
