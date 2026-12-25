@@ -547,7 +547,7 @@ export default {
         item_missing: 'not found in this store',
         variant_missing: 'this variant is not in this store',
         no_stock: 'no stock in this store',
-        price_not_lower: 'this store already sells it at RM {{price}}, not above the promo price',
+        price_not_lower: "this store's normal price is RM {{price}}, not above the promo price",
         duplicate: 'matches a listing another item already uses',
       },
       createDeals_one: 'Create {{count}} flash deal',

@@ -34,7 +34,7 @@ test('planItem: maps variants by option, caps quota at target stock, skips the r
   const target = product('t', 'Drone', [
     v('t1', 'Blue', { stock: 3 }),
     v('t2', 'Red', { stock: 0 }),
-    v('t3', 'Green', { price: 9.9 }),
+    v('t3', 'Green', { price: 5, originalPrice: 9.9 }),
   ]);
   const plan = planItem(rows, source, target, new Set());
   const by = Object.fromEntries(plan.models.map((m) => [m.sourceModelName, m]));
@@ -74,4 +74,11 @@ test('crossPayload: prices from source, quota can only go down, unknown pairs dr
   ]);
   const lowered = crossPayload(rows, [{ source_item_id: '1', source_model_id: '11', target_item_id: '900', target_model_id: '901', quota: 2 }]);
   assert.equal(lowered[0].models[0].stock, 2);
+});
+
+test('planItem: a running discount in the target store does not block (original price is used)', () => {
+  const rows = [row('1', '11', { model_name: 'Blue', input_promotion_price: 2.1 })];
+  const source = product('1', 'Sticker', [v('11', 'Blue')]);
+  const target = product('t', 'Sticker', [v('t1', 'Blue', { price: 1.78, originalPrice: 4.9 })]);
+  assert.equal(planItem(rows, source, target, new Set()).models[0].skip, null);
 });

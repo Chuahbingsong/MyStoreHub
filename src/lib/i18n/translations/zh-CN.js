@@ -508,7 +508,7 @@ export default {
         item_missing: '该店铺没有此商品',
         variant_missing: '该店铺没有此规格',
         no_stock: '该店铺无库存',
-        price_not_lower: '该店铺售价为 RM {{price}}，不高于秒杀价',
+        price_not_lower: '该店铺原价为 RM {{price}}，不高于秒杀价',
         duplicate: '对应的商品已被其他商品使用',
       },
       createDeals_one: '创建 {{count}} 个秒杀场次',

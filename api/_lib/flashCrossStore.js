@@ -23,7 +23,7 @@ import {
 // Prices are the SOURCE session's promo prices, unchanged. The quota is the
 // source quota, lowered to the target variant's stock when that is smaller.
 // A variant is left out (with a reason) when the target store lacks it, has
-// no stock, or already sells it at or below the promo price.
+// no stock, or its normal (original) price is not above the promo price.
 //
 // READ ONLY. The write still goes through copyFlashSale with this payload.
 
@@ -174,7 +174,9 @@ export function planItem(rows, sourceProduct, target, usedTargetModels) {
     const key = `${target.id}:${flashModelId(t)}`;
     out.targetModelId = flashModelId(t);
     out.targetModelName = t.name || '';
-    out.targetPrice = num(t.price);
+    // Against the ORIGINAL price: the current price already includes any
+    // discount or flash deal running in that store right now.
+    out.targetPrice = num(t.originalPrice) ?? num(t.price);
     out.targetStock = num(t.stock);
     if (usedTargetModels.has(key)) {
       out.skip = 'duplicate';
