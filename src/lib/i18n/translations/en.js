@@ -341,6 +341,7 @@ export default {
       upcoming: 'Upcoming',
       expired: 'Ended',
       rejected: 'Rejected',
+      deleted: 'Removed on Shopee',
     },
     emptyTab: {
       ongoing: 'No live sessions.',

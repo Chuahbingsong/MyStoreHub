@@ -225,6 +225,9 @@ function imageUrlFor(item) {
 // computes `type` at request time, so a row synced 2 minutes ago can already be
 // stale — the clock is the only honest source between polls.
 function liveState(sale, nowMs) {
+  // Deleted or replaced on Shopee (status 0, set by the sync when Shopee stops
+  // listing a session) — it will not run, so it is never Live or Upcoming.
+  if (sale.status === 0) return 'expired'
   const start = new Date(sale.start_time).getTime()
   const end = new Date(sale.end_time).getTime()
   if (nowMs < start) return 'upcoming'
@@ -275,17 +278,23 @@ function Thumb({ url, className }) {
 function StatusBadge({ sale, state }) {
   const { t } = useTranslation()
   const rejected = sale.status === 3
+  const deleted = sale.status === 0
   // `state` is a stable key from liveState(), never a display string.
-  const label = rejected ? t('flashDeals.state.rejected') : t(`flashDeals.state.${state}`)
+  const label = rejected
+    ? t('flashDeals.state.rejected')
+    : deleted
+      ? t('flashDeals.state.deleted')
+      : t(`flashDeals.state.${state}`)
 
   return (
     <span
       className={cn(
         'inline-flex shrink-0 items-center rounded-full px-2 py-0.5 text-[10px] font-medium',
         rejected && 'bg-red-100 text-red-700',
-        !rejected && state === 'ongoing' && 'bg-[#EE4D2D]/10 text-[#EE4D2D]',
-        !rejected && state === 'upcoming' && 'bg-blue-50 text-[#2563EB]',
-        !rejected && state === 'expired' && 'bg-gray-100 text-gray-500'
+        deleted && 'bg-gray-100 text-gray-500',
+        !rejected && !deleted && state === 'ongoing' && 'bg-[#EE4D2D]/10 text-[#EE4D2D]',
+        !rejected && !deleted && state === 'upcoming' && 'bg-blue-50 text-[#2563EB]',
+        !rejected && !deleted && state === 'expired' && 'bg-gray-100 text-gray-500'
       )}
     >
       {label}

@@ -312,6 +312,7 @@ export default {
       upcoming: '即将开始',
       expired: '已结束',
       rejected: '已驳回',
+      deleted: '已在 Shopee 删除',
     },
     emptyTab: {
       ongoing: '没有进行中的场次。',

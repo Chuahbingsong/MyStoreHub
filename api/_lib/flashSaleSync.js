@@ -185,7 +185,65 @@ async function fetchFlashSaleList(store, type, { deadline, stopBefore = null }) 
   if (!reachedEnd) {
     console.warn(`[flash-sale] [${store.id}] type=${type} list stopped at offset ${offset} (time or offset cap)`);
   }
+  // Callers that act on what is ABSENT from the list (markVanishedSessions)
+  // need to know the read was complete; the array stays the return value.
+  sales.complete = reachedEnd;
   return sales;
+}
+
+// A live session Shopee has stopped listing for this long is treated as gone.
+// Longer than a few cron ticks (~10 min each) and far longer than the ~2 min
+// the session list lags behind a fresh create, so a just-copied session
+// (recordCopiedSession) is never mistaken for a vanished one.
+export const VANISHED_AFTER_MS = 30 * 60 * 1000;
+const SESSION_STATUS_DELETED = 0;
+
+/**
+ * Pure: which stored live sessions (not ended yet) Shopee no longer lists.
+ * `stored` rows need { id, flash_sale_id, end_time, observed_at, status }.
+ */
+export function findVanishedSessions(stored, listedIds, nowMs, graceMs = VANISHED_AFTER_MS) {
+  return (stored ?? []).filter((r) => {
+    if (r.status === SESSION_STATUS_DELETED) return false;
+    if (listedIds.has(String(r.flash_sale_id))) return false;
+    if (new Date(r.end_time).getTime() <= nowMs) return false;
+    const seen = r.observed_at ? new Date(r.observed_at).getTime() : 0;
+    return nowMs - seen >= graceMs;
+  });
+}
+
+/**
+ * Sessions deleted or replaced on Shopee (Seller Centre, BigSeller) vanish
+ * from get_shop_flash_sale_list, and the upsert above never touches them
+ * again — so they stayed "Live"/"Upcoming" here until their slot ended, next
+ * to the session that replaced them (seen 25 Dec: 6 live for 4 stores).
+ * Only runs when the upcoming AND ongoing reads were complete, and marks the
+ * row deleted (status 0) rather than removing it; if Shopee lists it again,
+ * the next upsert restores its real status.
+ */
+async function markVanishedSessions(storeId, listedIds) {
+  const nowIso = new Date().toISOString();
+  const { data, error } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, flash_sale_id, end_time, observed_at, status')
+    .eq('store_id', storeId)
+    .gt('end_time', nowIso);
+  if (error) {
+    console.error(`[flash-sale] [${storeId}] vanished check failed:`, error.message);
+    return 0;
+  }
+  const gone = findVanishedSessions(data, listedIds, Date.now());
+  if (gone.length === 0) return 0;
+  const { error: updateError } = await supabaseAdmin
+    .from('flash_sales')
+    .update({ status: SESSION_STATUS_DELETED })
+    .in('id', gone.map((r) => r.id));
+  if (updateError) {
+    console.error(`[flash-sale] [${storeId}] could not mark vanished sessions:`, updateError.message);
+    return 0;
+  }
+  console.log(`[flash-sale] [${storeId}] marked ${gone.length} session(s) no longer on Shopee: ${gone.map((r) => r.flash_sale_id).join(', ')}`);
+  return gone.length;
 }
 
 /**
@@ -589,6 +647,7 @@ export async function syncStoreFlashSales(store, options = {}) {
     const sessions = [...sessionById.values()];
 
     if (sessions.length === 0) {
+      if (upcoming.complete && ongoing.complete) await markVanishedSessions(store.id, new Set());
       const msg = 'no flash sales in the upcoming/ongoing/last-7-days window';
       console.log(`[flash-sale] [${store.id}] ${msg}`);
       await logSyncComplete(logId, 'success', msg);
@@ -622,6 +681,11 @@ export async function syncStoreFlashSales(store, options = {}) {
     if (upsertError) throw new Error(`failed to upsert flash_sales: ${upsertError.message}`);
 
     const rowIdByFlashSaleId = new Map((upserted ?? []).map((r) => [String(r.flash_sale_id), r.id]));
+
+    let vanished = 0;
+    if (upcoming.complete && ongoing.complete) {
+      vanished = await markVanishedSessions(store.id, new Set(sessionById.keys()));
+    }
 
     // Which sessions already have items stored — an expired session is
     // immutable, so its items are fetched once and never re-fetched.
@@ -698,6 +762,7 @@ export async function syncStoreFlashSales(store, options = {}) {
       `${sessions.length} session(s) (${upcoming.length} upcoming, ${ongoing.length} ongoing, ` +
       `${expired.length} expired-7d); items synced for ${sessionsWithItems} session(s), ${itemsSynced} model row(s)` +
       (deferred > 0 ? `; ${deferred} deferred to next tick (time budget)` : '') +
+      (vanished > 0 ? `; ${vanished} no longer on Shopee, marked deleted` : '') +
       (failures.length > 0 ? `; ITEM FETCH FAILED for fs: ${failures.join(', ')}` : '');
 
     // Sessions upserted fine but every attempted item fetch failed => error,
