@@ -128,7 +128,12 @@ jobs:
             const { parseEnv } = require("node:util");
             const fs = require("node:fs");
             const env = parseEnv(fs.readFileSync(".vercel/.env.preview.local", "utf8"));
-            for (const [k, v] of Object.entries(env)) process.stdout.write(`--env\0${k}=${v}\0`);
+            const empty = [];
+            for (const [k, v] of Object.entries(env)) {
+              if (v === "") { empty.push(k); continue; }
+              process.stdout.write(`--env\0${k}=${v}\0`);
+            }
+            if (empty.length) console.error(`::warning::Empty in the production pull (Vercel "Sensitive" values cannot be pulled), so the preview uses its own Preview value for: ${empty.join(", ")}`);
           ')
           url=$(vercel deploy --prebuilt "${args[@]}" --token=${{ secrets.VERCEL_TOKEN }})
           echo "Preview: $url"
