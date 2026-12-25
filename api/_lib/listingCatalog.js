@@ -178,7 +178,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Lazada answers ApiCallLimit ("ban will last 1 seconds") when pages come too
 // fast. Wait the ban out and ask again, a few times, within the time budget.
-async function lazadaGetPatient(host, path, token, params, deadline) {
+export async function lazadaGetPatient(host, path, token, params, deadline) {
   for (let attempt = 0; ; attempt++) {
     try {
       return await lazadaGet(host, path, token, params);
@@ -219,7 +219,7 @@ async function lazadaCatalog(store, deadline) {
 
 /* --------------------------------- TikTok --------------------------------- */
 
-async function tiktokCall(method, path, shopCipher, accessToken, query = {}, bodyObj) {
+export async function tiktokCall(method, path, shopCipher, accessToken, query = {}, bodyObj) {
   const queryParams = {
     app_key: TIKTOK_APP_KEY,
     shop_cipher: shopCipher,
