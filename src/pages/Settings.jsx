@@ -14,6 +14,7 @@ import {
   Ticket,
   TicketPercent,
   Truck,
+  ListChecks,
   X,
   Zap,
 } from 'lucide-react'
@@ -687,6 +688,22 @@ export default function Settings() {
             </span>
             <span className="block text-xs text-[#6B7280]">
               {t('settings.promotions.boostDescription')}
+            </span>
+          </span>
+          <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
+        </button>
+        <button
+          type="button"
+          onClick={() => navigate('/listing-check')}
+          className="flex w-full items-center gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 text-left shadow-sm transition-colors hover:bg-[#FAFAF9]"
+        >
+          <ListChecks className="h-5 w-5 shrink-0 text-[#6B7280]" />
+          <span className="min-w-0 flex-1">
+            <span className="block text-sm font-medium text-[#1F2937]">
+              {t('settings.promotions.listingCheckLabel')}
+            </span>
+            <span className="block text-xs text-[#6B7280]">
+              {t('settings.promotions.listingCheckDescription')}
             </span>
           </span>
           <ChevronRight className="h-4 w-4 shrink-0 text-[#9CA3AF]" />
