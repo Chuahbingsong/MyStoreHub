@@ -1,6 +1,16 @@
-# Deploy MyStore Hub to Vercel production from GitHub, without a local computer.
+# Deploy MyStore Hub to Vercel from GitHub, without a local computer.
 # Runs only when started by hand (Actions tab > "Deploy to Vercel" > Run workflow,
-# or the GitHub API). It deploys the main branch as it is on GitHub.
+# or the GitHub API). Two kinds of run:
+#
+#   target = production  Deploys the main branch to mystorehub.vercel.app.
+#                        Any other branch is refused.
+#   target = preview     Deploys the chosen branch to its own preview link, so a
+#                        change can be tried (on a phone too) BEFORE it is merged.
+#                        Production is not touched. The preview uses the same
+#                        Supabase and shop connections as production, so it shows
+#                        live data and its buttons act on the real shops.
+#
+# Started with no inputs (as before), it deploys main to production.
 #
 # Needs three repository secrets (Settings > Secrets and variables > Actions):
 #   VERCEL_TOKEN       token from the Vercel account that owns the MyStore Hub project
@@ -10,9 +20,19 @@ name: Deploy to Vercel
 
 on:
   workflow_dispatch:
+    inputs:
+      target:
+        description: 'production (main only) or preview (any branch)'
+        type: choice
+        options: [production, preview]
+        default: production
+      branch:
+        description: 'Branch to deploy. Production always deploys main.'
+        type: string
+        default: main
 
 concurrency:
-  group: vercel-production
+  group: vercel-${{ inputs.target || 'production' }}-${{ inputs.branch || 'main' }}
   cancel-in-progress: false
 
 permissions:
@@ -21,16 +41,26 @@ permissions:
 env:
   VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
   VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+  TARGET: ${{ inputs.target || 'production' }}
+  BRANCH: ${{ inputs.branch || 'main' }}
 
 jobs:
   deploy:
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
-      - name: Check out main
+      - name: Check what is being deployed
+        run: |
+          if [ "$TARGET" = "production" ] && [ "$BRANCH" != "main" ]; then
+            echo "::error::Production deploys only the main branch (got \"$BRANCH\"). Use target=preview to try a branch."
+            exit 1
+          fi
+          echo "Deploying branch $BRANCH to $TARGET"
+
+      - name: Check out the branch
         uses: actions/checkout@v4
         with:
-          ref: main
+          ref: ${{ inputs.target == 'preview' && inputs.branch || 'main' }}
 
       - name: Check secrets are set
         run: |
@@ -57,14 +87,50 @@ jobs:
         run: rm -f .env .env.*
 
       - name: Pull Vercel production settings and env
+        if: env.TARGET == 'production'
         run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Build
+        if: env.TARGET == 'production'
         run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
 
       - name: Deploy to production
+        if: env.TARGET == 'production'
         run: |
           url=$(vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }})
           echo "Deployed: $url"
           echo "### Deployed to production" >> "$GITHUB_STEP_SUMMARY"
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"
+
+      # Preview: the project's Preview environment may have no env vars of its
+      # own, so the preview is built and run with the PRODUCTION values (same
+      # Supabase, same shop keys). VITE_API_BASE_URL is dropped so the
+      # preview's pages call the preview's own /api, not production's.
+      - name: Pull Vercel settings and production env for the preview
+        if: env.TARGET == 'preview'
+        run: |
+          vercel pull --yes --environment=preview --token=${{ secrets.VERCEL_TOKEN }}
+          vercel env pull .vercel/prod-env --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+          grep -v -E '^(VERCEL|VITE_API_BASE_URL=|TURBO_|NX_)' .vercel/prod-env > .vercel/.env.preview.local || true
+          rm -f .vercel/prod-env
+          echo "Env names used: $(cut -d= -f1 .vercel/.env.preview.local | tr '\n' ' ')"
+
+      - name: Build preview
+        if: env.TARGET == 'preview'
+        run: vercel build --token=${{ secrets.VERCEL_TOKEN }}
+
+      # The same values go to the preview's functions at run time. Parsed with
+      # Node's own .env parser and handed over NUL-separated, never printed.
+      - name: Deploy preview
+        if: env.TARGET == 'preview'
+        run: |
+          mapfile -d '' args < <(node -e '
+            const { parseEnv } = require("node:util");
+            const fs = require("node:fs");
+            const env = parseEnv(fs.readFileSync(".vercel/.env.preview.local", "utf8"));
+            for (const [k, v] of Object.entries(env)) process.stdout.write(`--env\0${k}=${v}\0`);
+          ')
+          url=$(vercel deploy --prebuilt "${args[@]}" --token=${{ secrets.VERCEL_TOKEN }})
+          echo "Preview: $url"
+          echo "### Preview of $BRANCH (production not touched)" >> "$GITHUB_STEP_SUMMARY"
           echo "$url" >> "$GITHUB_STEP_SUMMARY"
