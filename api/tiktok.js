@@ -39,6 +39,7 @@ import {
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
 import { loadCatalog } from './_lib/listingCatalog.js';
+import { prepareListing, uploadListing, categoryFields } from './_lib/listingUpload.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -996,15 +997,40 @@ async function handleListings(req, res) {
   }
 
   const storeId = req.body?.store_id;
-  try {
-    const { data: store, error } = await supabaseAdmin
+  const op = req.body?.op;
+  const loadOwnStore = async (id) => {
+    const { data, error } = await supabaseAdmin
       .from('stores')
       .select('*')
-      .eq('id', storeId ?? '')
+      .eq('id', id ?? '')
       .eq('user_id', user.id)
       .maybeSingle();
     if (error) throw new Error(`Failed to load store: ${error.message}`);
+    return data;
+  };
+  try {
+    const store = await loadOwnStore(storeId);
     if (!store) return res.status(404).json({ success: false, error: 'No matching store found' });
+
+    // { op: 'prepare', store_id: target, master_store_id, item_id } -> a draft to check (reads only)
+    if (op === 'prepare') {
+      const master = await loadOwnStore(req.body?.master_store_id);
+      if (!master) return res.status(404).json({ success: false, error: 'No matching Shopee store found' });
+      const draft = await prepareListing(store, master, String(req.body?.item_id ?? ''));
+      return res.status(200).json({ success: true, draft });
+    }
+    // { op: 'upload', store_id: target, draft } -> creates the listing (TikTok as a draft)
+    if (op === 'upload') {
+      const result = await uploadListing(store, req.body?.draft);
+      console.log(`[listing-upload] ${store.platform} ${store.id} created ${result.productId} from Shopee ${req.body?.draft?.itemId}`);
+      return res.status(200).json({ success: true, result });
+    }
+    // { op: 'category_fields', store_id: target, category_id } -> Lazada's required fields for it (reads only)
+    if (op === 'category_fields') {
+      const required = await categoryFields(store, req.body?.category_id);
+      return res.status(200).json({ success: true, required });
+    }
+    if (op) return res.status(400).json({ success: false, error: `Unknown op "${op}"` });
 
     const catalog = await loadCatalog(store);
     return res.status(200).json({
@@ -1016,8 +1042,8 @@ async function handleListings(req, res) {
       fetchedAt: new Date().toISOString(),
     });
   } catch (err) {
-    if (err.badInput) return res.status(400).json({ success: false, error: err.message });
-    console.error('[listing-check] failed', storeId, err);
+    if (err.badInput || err.platformRejected) return res.status(400).json({ success: false, error: err.message });
+    console.error('[listing-check] failed', storeId, op, err);
     return res.status(500).json({ success: false, error: err?.message || 'Failed to read products' });
   }
 }

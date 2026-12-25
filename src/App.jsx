@@ -17,6 +17,7 @@ import Scan from '@/pages/Scan'
 import Shipping from '@/pages/Shipping'
 import Promotions from '@/pages/Promotions'
 import ListingCheck from '@/pages/ListingCheck'
+import ListingUpload from '@/pages/ListingUpload'
 
 function App() {
   return (
@@ -135,6 +136,14 @@ function App() {
           element={
             <AppShell>
               <Scan />
+            </AppShell>
+          }
+        />
+        <Route
+          path="/listing-upload"
+          element={
+            <AppShell>
+              <ListingUpload />
             </AppShell>
           }
         />

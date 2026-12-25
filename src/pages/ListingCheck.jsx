@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { AlertTriangle, Copy, Loader2, Package, RefreshCw } from 'lucide-react'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -195,6 +196,7 @@ export function TargetCard({ target, master }) {
   const { t } = useTranslation()
   const [tab, setTab] = useState('missingProducts')
   const { picks, toggle, clear } = usePicks(target.storeId)
+  const navigate = useNavigate()
 
   const result = useMemo(
     () => (master?.products && target.products ? compareCatalogs(master.products, target.products) : null),
@@ -293,6 +295,19 @@ export function TargetCard({ target, master }) {
               )}
             </div>
           )}
+          {tab === 'missingProducts' &&
+            (() => {
+              const n = result.missingProducts.filter((x) => picks.has(`p:${x.master.id}`)).length
+              return n > 0 ? (
+                <Button
+                  size="sm"
+                  className="mt-2 w-full"
+                  onClick={() => navigate(`/listing-upload?target=${target.storeId}&master=${master.storeId}`)}
+                >
+                  {t('listingCheck.uploadTicked', { count: n, name: target.shopName })}
+                </Button>
+              ) : null
+            })()}
           <ul className="divide-y divide-[#F3F4F6]">
             {tab === 'missingProducts' &&
               result.missingProducts.map(({ master: m, possible }) => (

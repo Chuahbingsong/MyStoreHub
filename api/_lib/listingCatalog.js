@@ -166,6 +166,7 @@ export function lazadaProduct(p) {
   });
   return {
     id: String(p.item_id),
+    categoryId: p.primary_category != null ? String(p.primary_category) : null,
     title: p.attributes?.name ?? '',
     sku: null,
     status: p.status ?? skus[0]?.Status ?? null,
@@ -178,7 +179,7 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 // Lazada answers ApiCallLimit ("ban will last 1 seconds") when pages come too
 // fast. Wait the ban out and ask again, a few times, within the time budget.
-async function lazadaGetPatient(host, path, token, params, deadline) {
+export async function lazadaGetPatient(host, path, token, params, deadline) {
   for (let attempt = 0; ; attempt++) {
     try {
       return await lazadaGet(host, path, token, params);
@@ -219,7 +220,7 @@ async function lazadaCatalog(store, deadline) {
 
 /* --------------------------------- TikTok --------------------------------- */
 
-async function tiktokCall(method, path, shopCipher, accessToken, query = {}, bodyObj) {
+export async function tiktokCall(method, path, shopCipher, accessToken, query = {}, bodyObj) {
   const queryParams = {
     app_key: TIKTOK_APP_KEY,
     shop_cipher: shopCipher,
@@ -246,6 +247,15 @@ export function tiktokProduct(p) {
   const skus = p.skus ?? [];
   return {
     id: String(p.id),
+    categoryId: (() => {
+      const chain = p.category_chains ?? [];
+      const leaf = chain.find((c) => c.is_leaf) ?? chain[chain.length - 1];
+      return leaf?.id != null ? String(leaf.id) : null;
+    })(),
+    categoryName: (() => {
+      const chain = p.category_chains ?? [];
+      return chain.length ? chain.map((c) => c.local_name ?? c.name).filter(Boolean).join(' > ') : null;
+    })(),
     title: p.title ?? '',
     sku: null,
     status: p.status ?? null,
