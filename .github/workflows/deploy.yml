@@ -1,0 +1,70 @@
+# Deploy MyStore Hub to Vercel production from GitHub, without a local computer.
+# Runs only when started by hand (Actions tab > "Deploy to Vercel" > Run workflow,
+# or the GitHub API). It deploys the main branch as it is on GitHub.
+#
+# Needs three repository secrets (Settings > Secrets and variables > Actions):
+#   VERCEL_TOKEN       token from the Vercel account that owns the MyStore Hub project
+#   VERCEL_ORG_ID      "orgId" from .vercel/project.json
+#   VERCEL_PROJECT_ID  "projectId" from .vercel/project.json
+name: Deploy to Vercel
+
+on:
+  workflow_dispatch:
+
+concurrency:
+  group: vercel-production
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+env:
+  VERCEL_ORG_ID: ${{ secrets.VERCEL_ORG_ID }}
+  VERCEL_PROJECT_ID: ${{ secrets.VERCEL_PROJECT_ID }}
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Check out main
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Check secrets are set
+        run: |
+          missing=""
+          [ -n "${{ secrets.VERCEL_TOKEN }}" ] || missing="$missing VERCEL_TOKEN"
+          [ -n "$VERCEL_ORG_ID" ] || missing="$missing VERCEL_ORG_ID"
+          [ -n "$VERCEL_PROJECT_ID" ] || missing="$missing VERCEL_PROJECT_ID"
+          if [ -n "$missing" ]; then
+            echo "::error::Missing repository secrets:$missing"
+            exit 1
+          fi
+
+      - name: Set up Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Install Vercel CLI
+        run: npm install --global vercel@latest
+
+      # Same as .vercelignore on a CLI deploy: local env files are never used,
+      # so the Vercel project env (pulled below) is the only source.
+      - name: Remove local env files
+        run: rm -f .env .env.*
+
+      - name: Pull Vercel production settings and env
+        run: vercel pull --yes --environment=production --token=${{ secrets.VERCEL_TOKEN }}
+
+      - name: Build
+        run: vercel build --prod --token=${{ secrets.VERCEL_TOKEN }}
+
+      - name: Deploy to production
+        run: |
+          url=$(vercel deploy --prebuilt --prod --token=${{ secrets.VERCEL_TOKEN }})
+          echo "Deployed: $url"
+          echo "### Deployed to production" >> "$GITHUB_STEP_SUMMARY"
+          echo "$url" >> "$GITHUB_STEP_SUMMARY"
