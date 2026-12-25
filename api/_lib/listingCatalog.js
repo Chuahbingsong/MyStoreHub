@@ -64,6 +64,7 @@ export function shopeeModels(modelResponse, item) {
         name: '',
         options: [],
         price: num(item.price_info?.[0]?.current_price),
+        originalPrice: num(item.price_info?.[0]?.original_price),
         stock: num(item.stock_info_v2?.summary_info?.total_available_stock),
       },
     ];
@@ -77,6 +78,7 @@ export function shopeeModels(modelResponse, item) {
       name: options.join(' / '),
       options,
       price: num(priceInfo?.current_price),
+      originalPrice: num(priceInfo?.original_price),
       stock: num(m.stock_info_v2?.summary_info?.total_available_stock),
     };
   });

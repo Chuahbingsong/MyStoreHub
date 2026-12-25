@@ -51,7 +51,7 @@ export function similarity(a, b) {
   return (2 * shared) / (A.size + B.size)
 }
 
-function productSkus(p) {
+export function productSkus(p) {
   const set = new Set()
   const add = (s) => {
     const n = normSku(s)
@@ -110,29 +110,19 @@ function wordSet(v) {
   return new Set(normText(optionTexts(v).join(' ')).split(' ').filter(Boolean))
 }
 
-function isPlain(product) {
+export function isPlain(product) {
   const vs = product.variants ?? []
   return vs.length <= 1 && (vs[0]?.options ?? []).length === 0
 }
 
 /**
- * Finds master variants missing from the target product.
- * Returns { missing: [variant], extra: [targetVariant] }.
+ * Pairs each master variant with a target variant (or null), using the same
+ * steps compareVariants describes. A target variant is used at most once
+ * where a free one fits. Returns [{ master, index, target }].
  */
-export function compareVariants(master, target) {
-  const tVariants = target.variants ?? []
+export function pairVariants(mVariants, tVariants) {
   const used = new Set()
-  const missing = []
-
-  // A plain product (no variations) is present if the target product exists.
-  // So is a product with a single variant when the target listing also sells
-  // just one thing.
-  const mVariants = master.variants ?? []
-  if (isPlain(master) || (mVariants.length === 1 && tVariants.length === 1)) {
-    if (tVariants.length === 0) missing.push(...mVariants)
-    return { missing, extra: [] }
-  }
-
+  const pairs = []
   const bySku = new Map()
   const byKey = new Map()
   const byFlat = new Map()
@@ -152,7 +142,7 @@ export function compareVariants(master, target) {
     if (bo && !byBareOpts.has(bo)) byBareOpts.set(bo, i)
   })
 
-  for (const mv of master.variants ?? []) {
+  for (const mv of mVariants) {
     let hit = null
     const s = normSku(mv.sku)
     if (s && bySku.has(s)) hit = bySku.get(s)
@@ -198,8 +188,35 @@ export function compareVariants(master, target) {
       })
       if (bestScore >= VARIANT_NAME_MATCH) hit = best
     }
-    if (hit == null) missing.push(mv)
-    else used.add(hit)
+    if (hit != null) used.add(hit)
+    pairs.push({ master: mv, index: hit, target: hit == null ? null : tVariants[hit] })
+  }
+
+  return pairs
+}
+
+/**
+ * Finds master variants missing from the target product.
+ * Returns { missing: [variant], extra: [targetVariant] }.
+ */
+export function compareVariants(master, target) {
+  const tVariants = target.variants ?? []
+  const missing = []
+
+  // A plain product (no variations) is present if the target product exists.
+  // So is a product with a single variant when the target listing also sells
+  // just one thing.
+  const mVariants = master.variants ?? []
+  if (isPlain(master) || (mVariants.length === 1 && tVariants.length === 1)) {
+    if (tVariants.length === 0) missing.push(...mVariants)
+    return { missing, extra: [] }
+  }
+
+  const pairs = pairVariants(mVariants, tVariants)
+  const used = new Set()
+  for (const p of pairs) {
+    if (p.index == null) missing.push(p.master)
+    else used.add(p.index)
   }
 
   // Target variants nobody matched, only worth showing when the master side

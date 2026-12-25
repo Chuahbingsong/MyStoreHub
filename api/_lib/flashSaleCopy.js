@@ -261,7 +261,11 @@ export function diffSentVsPersisted(payloadItems, persistedModels) {
  * Returns { status: 'success' | 'partial', ... } — never throws to signal a
  * partial write, because a thrown error would lose the diff.
  */
-export async function copyFlashSale(store, { sourceRowId, timeslotId, template = null }, options = {}) {
+export async function copyFlashSale(
+  store,
+  { sourceRowId, timeslotId, template = null, crossItems = null, crossSourceFlashSaleId = null },
+  options = {}
+) {
   if (!COPY_ENABLED) {
     throw new Error('Copy is disabled (COPY_ENABLED=false in api/_lib/flashSaleCopy.js)');
   }
@@ -275,7 +279,7 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId, template =
   try {
     ({ freshStore, source, payloadItems } = await prepareCopy(
       store,
-      { sourceRowId, timeslotId, template },
+      { sourceRowId, timeslotId, template, crossItems, crossSourceFlashSaleId },
       options.ownAttemptId ?? null
     ));
   } catch (err) {
@@ -298,7 +302,9 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId, template =
   // so one bad item costs only itself, for this session only.
   const { addError, addFailures, sentItems } = await addItems(freshStore, store.id, flashSaleId, payloadItems, {
     deadline,
-    perItemFallback: Boolean(template),
+    // A copy into ANOTHER store is item by item too: its items are mapped
+    // listings that Shopee may refuse one at a time (price, stock, promotion).
+    perItemFallback: Boolean(template) || Boolean(crossItems),
   });
 
   // ---- 3. MANDATORY read-back + diff ----
@@ -338,9 +344,11 @@ export async function copyFlashSale(store, { sourceRowId, timeslotId, template =
     ? itemOutcome.enabledItemCount < payloadItems.length
       ? 'partial'
       : 'success'
-    : addError && diff.status === 'success'
-      ? 'partial'
-      : diff.status;
+    : crossItems && diff.status === 'success' && addFailures.length === 0
+      ? 'success' // batch refused but every item then went in on its own
+      : addError && diff.status === 'success'
+        ? 'partial'
+        : diff.status;
 
   // ---- 4. record it locally so the page shows it now, not at the next sync ----
   const recorded = await recordQuietly(store, {
@@ -398,12 +406,18 @@ export function isMissingTable(error) {
  * source session + enabled items, and the slot-free guard. Any throw from here
  * means nothing reached Shopee.
  */
-async function prepareCopy(store, { sourceRowId, timeslotId, template }, ownAttemptId) {
+async function prepareCopy(store, { sourceRowId, timeslotId, template, crossItems, crossSourceFlashSaleId }, ownAttemptId) {
   const freshStore = await ensureFreshToken(store);
 
   let source;
   let payloadItems;
-  if (template) {
+  if (crossItems) {
+    // Copy from another store: items already mapped to THIS store's listings
+    // (api/_lib/flashCrossStore.js crossPayload), prices from the source.
+    source = { flash_sale_id: crossSourceFlashSaleId ?? 'other-store' };
+    payloadItems = crossItems;
+    if (payloadItems.length === 0) throw new Error('none of the items could be matched in this store');
+  } else if (template) {
     // Auto-renew: the store's saved template, sent in full. Its source session
     // may long since have been pruned; only its id is kept, for the logs.
     source = { flash_sale_id: template.source_flash_sale_id ?? 'template' };

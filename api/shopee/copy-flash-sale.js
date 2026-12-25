@@ -10,6 +10,7 @@ import {
 } from '../_lib/flashSaleCopy.js';
 import { saveTemplateFromSession } from '../_lib/flashRenewTemplate.js';
 import { withCors } from '../_lib/cors.js';
+import { planCrossCopy, loadSourceRows, crossPayload } from '../_lib/flashCrossStore.js';
 
 // Copies one flash sale session into a free upcoming slot. This is the ONLY
 // endpoint in the app that writes to Shopee.
@@ -55,6 +56,8 @@ async function handler(req, res) {
   if (req.query?.action === 'auto-renew') return handleAutoRenewSave(req, res, user);
   // "Set as auto-renew template": local write only, nothing reaches Shopee.
   if (req.query?.action === 'renew-template') return handleTemplateSave(req, res, user);
+  // Read-only plan for copying a session into another Shopee store.
+  if (req.query?.action === 'cross-plan') return handleCrossPlan(req, res, user);
 
   // The gate, before anything can reach Shopee.
   if (!COPY_ENABLED) {
@@ -65,7 +68,7 @@ async function handler(req, res) {
     });
   }
 
-  const { source_row_id, timeslot_id } = req.body ?? {};
+  const { source_row_id, timeslot_id, target_store_id, pairs } = req.body ?? {};
   if (!source_row_id || !timeslot_id) {
     return res
       .status(400)
@@ -96,12 +99,38 @@ async function handler(req, res) {
   if (!store) return res.status(404).json({ success: false, error: 'Store not found' });
   if (store.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
 
+  // Copy into ANOTHER store: everything below (rate window, lock, log, the
+  // write) runs against the TARGET store; the items are mapped to its own
+  // listings, prices taken from the source session.
+  let target = store;
+  let crossItems = null;
+  if (target_store_id && String(target_store_id) !== String(store.id)) {
+    const { data: other, error: otherError } = await supabaseAdmin
+      .from('stores')
+      .select('*')
+      .eq('id', target_store_id)
+      .eq('platform', 'shopee')
+      .maybeSingle();
+    if (otherError) return res.status(500).json({ success: false, error: 'Failed to load target store' });
+    if (!other) return res.status(404).json({ success: false, error: 'Target store not found' });
+    if (other.user_id !== user.id) return res.status(403).json({ success: false, error: 'Forbidden' });
+    try {
+      crossItems = crossPayload(await loadSourceRows(source_row_id), Array.isArray(pairs) ? pairs : []);
+    } catch (err) {
+      return res.status(500).json({ success: false, error: err.message });
+    }
+    if (crossItems.length === 0) {
+      return res.status(422).json({ success: false, error: 'None of the items could be matched in this store.' });
+    }
+    target = other;
+  }
+
   // ---- rolling window ----
   const windowStart = new Date(Date.now() - COPY_WINDOW_MS).toISOString();
   const { count, error: countError } = await supabaseAdmin
     .from('sync_logs')
     .select('id', { count: 'exact', head: true })
-    .eq('store_id', store.id)
+    .eq('store_id', target.id)
     .eq('sync_type', SYNC_TYPE)
     .gte('synced_at', windowStart);
 
@@ -134,7 +163,7 @@ async function handler(req, res) {
   }
 
   // ---- in-flight lock ----
-  const canProceed = await acquireSyncLock(store.id, SYNC_TYPE);
+  const canProceed = await acquireSyncLock(target.id, SYNC_TYPE);
   if (!canProceed) {
     return res.status(429).json({
       success: false,
@@ -144,12 +173,14 @@ async function handler(req, res) {
     });
   }
 
-  const logId = await logSyncStart(store.id, SYNC_TYPE);
+  const logId = await logSyncStart(target.id, SYNC_TYPE);
 
   try {
     const result = await copyFlashSale(
-      store,
-      { sourceRowId: source_row_id, timeslotId: timeslot_id },
+      target,
+      crossItems
+        ? { timeslotId: timeslot_id, crossItems, crossSourceFlashSaleId: source.flash_sale_id }
+        : { sourceRowId: source_row_id, timeslotId: timeslot_id },
       { deadline: Date.now() + 25_000 }
     );
 
@@ -277,5 +308,50 @@ async function handleTemplateSave(req, res, user) {
     }
     console.error('[copy-flash-sale] template: save failed', err);
     return res.status(422).json({ success: false, error: err.message });
+  }
+}
+
+/**
+ * POST ?action=cross-plan  body { source_row_id, target_store_id }
+ * Read only: how a session would map onto another Shopee store's listings,
+ * per item and variant, with the reason for anything left out.
+ */
+async function handleCrossPlan(req, res, user) {
+  const { source_row_id: sourceRowId, target_store_id: targetStoreId } = req.body ?? {};
+  if (!sourceRowId || !targetStoreId) {
+    return res.status(400).json({ success: false, error: 'source_row_id and target_store_id are required' });
+  }
+  const { data: source, error: sourceError } = await supabaseAdmin
+    .from('flash_sales')
+    .select('id, store_id, flash_sale_id')
+    .eq('id', sourceRowId)
+    .maybeSingle();
+  if (sourceError) return res.status(500).json({ success: false, error: 'Failed to load source session' });
+  if (!source) return res.status(404).json({ success: false, error: 'Source session not found' });
+
+  const { data: stores, error: storesError } = await supabaseAdmin
+    .from('stores')
+    .select('*')
+    .in('id', [source.store_id, targetStoreId])
+    .eq('platform', 'shopee');
+  if (storesError) return res.status(500).json({ success: false, error: 'Failed to load stores' });
+  const sourceStore = (stores ?? []).find((s) => s.id === source.store_id);
+  const targetStore = (stores ?? []).find((s) => s.id === targetStoreId);
+  if (!sourceStore || !targetStore) return res.status(404).json({ success: false, error: 'Store not found' });
+  if (sourceStore.user_id !== user.id || targetStore.user_id !== user.id) {
+    return res.status(403).json({ success: false, error: 'Forbidden' });
+  }
+
+  try {
+    const plan = await planCrossCopy({
+      sourceStore,
+      sourceRowId: source.id,
+      targetStore,
+      deadline: Date.now() + 25_000,
+    });
+    return res.status(200).json({ success: true, targetStoreId: targetStore.id, ...plan });
+  } catch (err) {
+    console.error('[copy-flash-sale] cross-plan failed', err);
+    return res.status(502).json({ success: false, error: err.message });
   }
 }
