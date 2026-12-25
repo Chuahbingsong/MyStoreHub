@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
+import { toast } from 'sonner'
 import { ArrowLeft, CheckCircle2, Loader2, Package, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { supabase } from '@/lib/supabase'
@@ -96,8 +97,28 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
   const setAttr = (name, value) => set({ attributes: { ...(d.attributes ?? {}), [name]: value } })
   const missingRequired = (d.required ?? []).filter((r) => !d.attributes?.[r.name])
 
+  const status = item.result ? 'done' : item.uploading ? 'uploading' : item.error ? 'failed' : 'ready'
+  const statusCls = {
+    done: 'bg-emerald-100 text-emerald-700',
+    uploading: 'bg-blue-100 text-blue-700',
+    failed: 'bg-red-100 text-red-700',
+    ready: 'bg-[#F3F4F6] text-[#6B7280]',
+  }[status]
+
   return (
-    <div className={cn('rounded-xl border bg-white p-3 shadow-sm', item.result ? 'border-emerald-300' : 'border-[#ECECEC]')}>
+    <div
+      className={cn(
+        'rounded-xl border bg-white p-3 shadow-sm',
+        status === 'done' ? 'border-emerald-300' : status === 'failed' ? 'border-red-300' : 'border-[#ECECEC]'
+      )}
+    >
+      <div className="mb-2 flex items-center justify-between gap-2">
+        <span className={cn('inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium', statusCls)}>
+          {status === 'uploading' && <Loader2 className="h-3 w-3 animate-spin" />}
+          {status === 'done' && <CheckCircle2 className="h-3 w-3" />}
+          {t(`listingUpload.status.${status}`)}
+        </span>
+      </div>
       <div className="flex gap-2 overflow-x-auto pb-1">
         {d.images.map((src) => (
           <img key={src} src={src} alt="" className="h-16 w-16 shrink-0 rounded-md object-cover" loading="lazy" />
@@ -199,7 +220,9 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
           )}
         </div>
 
-        {item.error && <p className="text-xs text-red-600">{item.error}</p>}
+        {item.error && item.draft && (
+          <p className="rounded-md bg-red-50 px-2 py-1.5 text-xs text-red-700">{t('listingUpload.failedLine', { error: item.error })}</p>
+        )}
         {item.result ? (
           <p className="flex items-center gap-1 text-xs text-emerald-700">
             <CheckCircle2 className="h-4 w-4" />
@@ -219,6 +242,8 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
               ? t('listingUpload.uploading')
               : missingRequired.length
                 ? t('listingUpload.fillRequired', { count: missingRequired.length })
+                : item.error
+                  ? t('listingUpload.retry')
                 : platform === 'tiktok'
                   ? t('listingUpload.uploadDraft')
                   : t('listingUpload.upload')}
@@ -358,8 +383,11 @@ export default function ListingUpload() {
       const { result } = await post({ op: 'upload', store_id: targetId, draft: { ...item.draft, ...settings } })
       update(id, { uploading: false, result })
       dropPick(targetId, id)
+      toast.success(t(result.draft ? 'listingUpload.toastDraft' : 'listingUpload.toastLive', { title: item.draft.title.slice(0, 40) }))
     } catch (err) {
-      update(id, { uploading: false, error: describeRequestError(t, err, t('listingUpload.uploadError')) })
+      const message = describeRequestError(t, err, t('listingUpload.uploadError'))
+      update(id, { uploading: false, error: message })
+      toast.error(t('listingUpload.toastFailed', { title: item.draft.title.slice(0, 40) }))
     }
   }
 
@@ -421,6 +449,16 @@ export default function ListingUpload() {
           )}
         </div>
 
+        {items.length > 0 && (
+          <p className="text-xs text-[#1F2937]">
+            {t('listingUpload.summary', {
+              done: items.filter((x) => x.result).length,
+              uploading: items.filter((x) => x.uploading).length,
+              failed: items.filter((x) => x.error && !x.result && x.draft).length,
+              total: items.length,
+            })}
+          </p>
+        )}
         {items.length === 0 && <p className="py-10 text-center text-sm text-[#6B7280]">{t('listingUpload.nothingTicked')}</p>}
 
         {items.map((item) => (
