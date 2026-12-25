@@ -82,3 +82,23 @@ test('planItem: a running discount in the target store does not block (original 
   const target = product('t', 'Sticker', [v('t1', 'Blue', { price: 1.78, originalPrice: 4.9 })]);
   assert.equal(planItem(rows, source, target, new Set()).models[0].skip, null);
 });
+
+test('planItem: one product sold as two listings in the target store', () => {
+  const rows = [row('1', '11', { model_name: 'Blue' }), row('1', '12', { model_name: 'Red' })];
+  const source = product('1', 'Drone', [v('11', 'Blue'), v('12', 'Red')]);
+  const a = product('a', 'Drone', [v('a1', 'Blue')]);
+  const b = product('b', 'Drone', [v('b1', 'Red'), v('b2', 'Green')]);
+  const plan = planItem(rows, source, [a, b], new Set());
+  const by = Object.fromEntries(plan.models.map((m) => [m.sourceModelName, m]));
+  assert.equal(by.Blue.targetItemId, 'a');
+  assert.equal(by.Red.targetItemId, 'b');
+  assert.equal(plan.targetListings, 2);
+});
+
+test('planItem: a listing variant already used by another source item is not reused', () => {
+  const used = new Set();
+  const target = product('t', 'Drone', [v('t1', 'Blue')]);
+  planItem([row('1', '11', { model_name: 'Blue' }), row('1', '12', { model_name: 'Red' })], product('1', 'Drone', [v('11', 'Blue'), v('12', 'Red')]), [target], used);
+  const second = planItem([row('2', '21', { model_name: 'Blue' }), row('2', '22', { model_name: 'Red' })], product('2', 'Drone', [v('21', 'Blue'), v('22', 'Red')]), [target], used);
+  assert.equal(second.models[0].skip, 'variant_missing');
+});

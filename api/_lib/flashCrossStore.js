@@ -27,7 +27,7 @@ import {
 //
 // READ ONLY. The write still goes through copyFlashSale with this payload.
 
-const CANDIDATES_BY_NAME = 3;
+const CANDIDATES_BY_NAME = 6;
 const SHOPEE_BASE_BATCH = 50;
 
 function clean(s) {
@@ -80,34 +80,39 @@ export async function loadSourceRows(sourceRowId) {
 }
 
 /**
- * Pure. Picks the target product for one source product among candidates:
- * shared SKUs first, else the closest title at or above NAME_MATCH.
- * Returns { target, by, score } or { target: null, possible }.
+ * Pure. The target listings that are the same product as `master`: any that
+ * shares a seller SKU, and any whose title is at least NAME_MATCH alike. A
+ * store can sell one product as several listings, so all of them are kept.
+ * Returns { matches: [{ target, by, score }], possible }.
  */
-export function pickTarget(master, candidates) {
+export function qualifyTargets(master, candidates) {
   const mSkus = productSkus(master);
-  let best = null;
-  let bestVotes = 0;
-  for (const c of candidates) {
-    let votes = 0;
-    for (const s of productSkus(c)) if (mSkus.has(s)) votes += 1;
-    if (votes > bestVotes) {
-      bestVotes = votes;
-      best = c;
-    }
-  }
-  if (best) return { target: best, by: 'sku', score: 1 };
+  const matches = [];
   let top = null;
   let topScore = 0;
   for (const c of candidates) {
+    let votes = 0;
+    for (const s of productSkus(c)) if (mSkus.has(s)) votes += 1;
     const sc = similarity(master.title, c.title);
+    if (votes > 0) matches.push({ target: c, by: 'sku', score: 1 + votes });
+    else if (sc >= NAME_MATCH) matches.push({ target: c, by: 'name', score: sc });
     if (sc > topScore) {
       topScore = sc;
       top = c;
     }
   }
-  if (top && topScore >= NAME_MATCH) return { target: top, by: 'name', score: topScore };
-  return { target: null, possible: top && topScore >= POSSIBLE_MATCH ? { title: top.title, score: topScore } : null };
+  return {
+    matches,
+    possible: matches.length === 0 && top && topScore >= POSSIBLE_MATCH ? { title: top.title, score: topScore } : null,
+  };
+}
+
+/** Back-compat helper (tests): the best single match, or null. */
+export function pickTarget(master, candidates) {
+  const { matches, possible } = qualifyTargets(master, candidates);
+  if (matches.length === 0) return { target: null, possible };
+  const best = [...matches].sort((a, b) => b.score - a.score)[0];
+  return { target: best.target, by: best.by, score: best.score };
 }
 
 /** Shopee's model id for a flash sale: 0 for an item without variations. */
@@ -116,11 +121,14 @@ function flashModelId(variant) {
 }
 
 /**
- * Pure. Plans one source item against its target product.
- * rows: the source item's enabled flash rows. sourceProduct may be null (then
- * the rows' own names are used).
+ * Pure. Plans one source item against the target listings that match it.
+ * Each source variant goes to the first listing that has it; the listing that
+ * covers the most variants is tried first. rows: the source item's enabled
+ * flash rows. sourceProduct may be null (then the rows' own names are used).
+ * targets: one product, or an array of them (best first).
  */
-export function planItem(rows, sourceProduct, target, usedTargetModels) {
+export function planItem(rows, sourceProduct, targets, usedTargetModels) {
+  const list = (Array.isArray(targets) ? targets : targets ? [targets] : []).filter(Boolean);
   const first = rows[0];
   const sourceVariants = sourceProduct?.variants ?? [];
   const byModel = new Map(sourceVariants.map((v) => [flashModelId(v), v]));
@@ -137,22 +145,35 @@ export function planItem(rows, sourceProduct, target, usedTargetModels) {
     };
   });
 
-  const tVariants = target?.variants ?? [];
-  let pairs;
-  if (!target) {
-    pairs = masters.map((m) => ({ m, t: null }));
-  } else if (masters.length === 1 && tVariants.length === 1) {
+  const free = (target) => target.variants.filter((tv) => !usedTargetModels.has(`${target.id}:${flashModelId(tv)}`));
+  const pairsWith = (target, idx) => {
+    const tv = free(target);
+    if (tv.length === 0 || idx.length === 0) return [];
     // One thing on each side: they are the same thing.
-    pairs = [{ m: masters[0], t: tVariants[0] }];
-  } else {
+    if (idx.length === 1 && masters.length === 1 && target.variants.length === 1) return [{ i: idx[0], t: tv[0] }];
     const found = pairVariants(
-      masters.map((m) => m.variant),
-      tVariants
+      idx.map((i) => masters[i].variant),
+      tv
     );
-    pairs = masters.map((m, i) => ({ m, t: found[i].target }));
+    return found.map((f, k) => ({ i: idx[k], t: f.target })).filter((x) => x.t);
+  };
+
+  const assigned = new Array(masters.length).fill(null);
+  const all = masters.map((_, i) => i);
+  const ordered = [...list].sort((a, b) => pairsWith(b, all).length - pairsWith(a, all).length);
+  for (const target of ordered) {
+    const left = all.filter((i) => !assigned[i]);
+    if (left.length === 0) break;
+    for (const { i, t } of pairsWith(target, left)) {
+      const key = `${target.id}:${flashModelId(t)}`;
+      if (usedTargetModels.has(key)) continue;
+      assigned[i] = { target, t };
+      // Claimed now so a later variant can't take the same listing variant.
+      usedTargetModels.add(key);
+    }
   }
 
-  const models = pairs.map(({ m, t }) => {
+  const models = masters.map((m, i) => {
     const price = Number(m.row.input_promotion_price);
     const sourceQuota = Number(m.row.campaign_stock ?? 1);
     const out = {
@@ -160,6 +181,7 @@ export function planItem(rows, sourceProduct, target, usedTargetModels) {
       sourceModelName: m.row.model_name ?? m.variant.name ?? '',
       price,
       sourceQuota,
+      targetItemId: null,
       targetModelId: null,
       targetModelName: null,
       targetPrice: null,
@@ -167,40 +189,42 @@ export function planItem(rows, sourceProduct, target, usedTargetModels) {
       quota: null,
       skip: null,
     };
-    if (!t) {
-      out.skip = target ? 'variant_missing' : 'item_missing';
+    const a = assigned[i];
+    if (!a) {
+      out.skip = list.length ? 'variant_missing' : 'item_missing';
       return out;
     }
-    const key = `${target.id}:${flashModelId(t)}`;
+    const { target, t } = a;
+    out.targetItemId = target.id;
     out.targetModelId = flashModelId(t);
     out.targetModelName = t.name || '';
     // Against the ORIGINAL price: the current price already includes any
     // discount or flash deal running in that store right now.
     out.targetPrice = num(t.originalPrice) ?? num(t.price);
     out.targetStock = num(t.stock);
-    if (usedTargetModels.has(key)) {
-      out.skip = 'duplicate';
-      return out;
-    }
+    const release = () => usedTargetModels.delete(`${target.id}:${out.targetModelId}`);
     if (out.targetStock != null && out.targetStock <= 0) {
       out.skip = 'no_stock';
+      release();
       return out;
     }
     if (out.targetPrice != null && price >= out.targetPrice - 0.005) {
       out.skip = 'price_not_lower';
+      release();
       return out;
     }
-    usedTargetModels.add(key);
     out.quota = out.targetStock != null ? Math.max(1, Math.min(sourceQuota, out.targetStock)) : sourceQuota;
     return out;
   });
 
+  const usedTargets = [...new Set(models.filter((m) => m.targetItemId).map((m) => m.targetItemId))];
   return {
     sourceItemId: String(first.item_id),
     sourceTitle: sourceProduct?.title || first.item_name || '',
     purchaseLimit: first.purchase_limit ?? 0,
-    targetItemId: target?.id ?? null,
-    targetTitle: target?.title ?? null,
+    targetItemId: usedTargets[0] ?? ordered[0]?.id ?? null,
+    targetTitle: (ordered.find((p) => p.id === usedTargets[0]) ?? ordered[0])?.title ?? null,
+    targetListings: usedTargets.length,
     models,
   };
 }
@@ -266,10 +290,14 @@ export async function planCrossCopy({ sourceStore, sourceRowId, targetStore, dea
       .get(itemId)
       .map((id) => targetProducts.get(id))
       .filter((p) => p && (!p.status || p.status === 'NORMAL'));
-    const pick = pickTarget(master, candidates);
-    const plan = planItem(itemRows, sp, pick.target, used);
-    plan.matchedBy = pick.target ? pick.by : null;
-    plan.possible = pick.possible ?? null;
+    const { matches, possible } = qualifyTargets(master, candidates);
+    const plan = planItem(
+      itemRows,
+      sp,
+      matches.map((m) => m.target),
+      used
+    );
+    plan.possible = possible ?? null;
     items.push(plan);
   }
 

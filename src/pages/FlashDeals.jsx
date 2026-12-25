@@ -1665,7 +1665,7 @@ function CopySheet({
             .map((m) => ({
               source_item_id: item.sourceItemId,
               source_model_id: m.sourceModelId,
-              target_item_id: item.targetItemId,
+              target_item_id: m.targetItemId,
               target_model_id: m.targetModelId,
               quota: m.quota,
             }))
