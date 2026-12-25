@@ -116,7 +116,7 @@ jobs:
           rm -f .vercel/prod-env
           echo "Env names used: $(grep -v '^#' .vercel/.env.preview.local | cut -d= -f1 | tr '\n' ' ')"
           echo "Names set on the project's own Preview environment:"
-          vercel env ls preview --token=${{ secrets.VERCEL_TOKEN }} | awk 'NR>1 {print $1}' | tr '\n' ' ' || true
+          vercel env ls --environment=preview --token=${{ secrets.VERCEL_TOKEN }} 2>/dev/null | awk '/^ *[A-Z][A-Z0-9_]+ /{print $1}' | tr '\n' ' ' || true
 
       - name: Build preview
         if: env.TARGET == 'preview'
@@ -133,10 +133,10 @@ jobs:
             const env = parseEnv(fs.readFileSync(".vercel/.env.preview.local", "utf8"));
             const empty = [];
             for (const [k, v] of Object.entries(env)) {
-              if (v === "") { empty.push(k); continue; }
+              if (v === "" || v === "[SENSITIVE]") { empty.push(k); continue; }
               process.stdout.write(`--env\0${k}=${v}\0`);
             }
-            if (empty.length) console.error(`::warning::Empty in the production pull (Vercel "Sensitive" values cannot be pulled), so the preview uses its own Preview value for: ${empty.join(", ")}`);
+            if (empty.length) console.error(`::warning::Not readable from production (Vercel Sensitive), so the preview uses the value set on its own Preview environment, if any, for: ${empty.join(", ")}`);
           ')
           url=$(vercel deploy --prebuilt "${args[@]}" --token=${{ secrets.VERCEL_TOKEN }})
           echo "Preview: $url"
