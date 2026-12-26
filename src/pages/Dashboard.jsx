@@ -408,11 +408,7 @@ export default function Dashboard() {
         {t('dashboard.stats.basis')}
       </p>
 
-      {/* Loads on its own after the page, from a 15-minute cache — never holds
-          up the tiles above. See src/components/ExpiringPromosCard.jsx. */}
-      <ExpiringPromosCard storeId={store} />
-
-      <section className="mt-5 px-4">
+      <section className="px-4">
         <h2 className="mb-2.5 font-semibold text-[#1F2937]">{t('dashboard.platforms.title')}</h2>
         <div className="grid grid-cols-2 gap-3">
           {loading
@@ -511,6 +507,11 @@ export default function Dashboard() {
           )}
         </div>
       </section>
+
+      {/* Below Recent Orders (user's choice). Loads on its own after the page,
+          from a 15-minute cache — never holds up anything above it. See
+          src/components/ExpiringPromosCard.jsx. */}
+      <ExpiringPromosCard storeId={store} />
 
       <section className="mt-5 px-4">
         <h2 className="mb-2.5 font-semibold text-[#1F2937]">{t('dashboard.quickActions.title')}</h2>
