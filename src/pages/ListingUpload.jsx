@@ -76,7 +76,7 @@ function Field({ label, children }) {
 
 const inputCls = 'mt-0.5 w-full rounded-md border border-[#E5E7EB] bg-white px-2 py-1.5 text-xs'
 
-function ProductCard({ item, settings, platform, onChange, onUpload, categoryChoices, onCategory }) {
+function ProductCard({ item, settings, platform, onChange, onUpload, onCheck, categoryChoices, onCategory }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
   const d = item.draft
@@ -229,8 +229,37 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
             {item.result.draft
               ? t('listingUpload.doneDraft', { id: item.result.productId })
               : t('listingUpload.doneLive', { id: item.result.productId })}
+            {item.result.skippedPhotos > 0 && ` ${t('listingUpload.skippedPhotos', { count: item.result.skippedPhotos })}`}
           </p>
         ) : (
+          <>
+          {platform === 'tiktok' && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                className="w-full gap-1.5"
+                disabled={item.checking || item.uploading || !d.categoryId}
+                onClick={onCheck}
+              >
+                {item.checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                {item.checking ? t('listingUpload.checking') : t('listingUpload.check')}
+              </Button>
+              {item.check && (
+                <p
+                  className={cn(
+                    'rounded-md px-2 py-1.5 text-xs',
+                    item.check.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
+                  )}
+                >
+                  {item.check.ok ? t('listingUpload.checkOk') : t('listingUpload.checkProblems', { list: item.check.blockers.join(' ') })}
+                  {item.check.tips.length > 0 && (
+                    <span className="mt-1 block text-[#6B7280]">{t('listingUpload.checkTips', { list: item.check.tips.join(' ') })}</span>
+                  )}
+                </p>
+              )}
+            </>
+          )}
           <Button
             size="sm"
             className="w-full gap-1.5"
@@ -248,6 +277,7 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
                   ? t('listingUpload.uploadDraft')
                   : t('listingUpload.upload')}
           </Button>
+          </>
         )}
       </div>
     </div>
@@ -391,6 +421,31 @@ export default function ListingUpload() {
     }
   }
 
+  // Asks TikTok to check the listing. Creates nothing on the shop.
+  const checkOne = async (id) => {
+    const item = items.find((x) => x.id === id)
+    if (!item?.draft) return
+    update(id, { checking: true, check: null, error: null })
+    try {
+      const { result } = await post({ op: 'check', store_id: targetId, draft: { ...item.draft, ...settings } })
+      const collect = (v, out) => {
+        if (!v) return out
+        if (typeof v === 'string') {
+          // Skip bare codes and field names like SEO_DIAGNOSTIC_ITEM or TITLE.
+          if (!/^[A-Z0-9_]+$/.test(v) && v.trim().split(/\s+/).length > 2) out.push(v.trim())
+        } else if (Array.isArray(v)) v.forEach((x) => collect(x, out))
+        else if (typeof v === 'object') Object.values(v).forEach((x) => collect(x, out))
+        return out
+      }
+      const blockers = [...new Set(collect(result.fail_reasons, []))]
+      const tips = [...new Set(collect(result.diagnoses, []))]
+      const ok = String(result.check_result ?? '').toUpperCase() !== 'FAILED' && blockers.length === 0
+      update(id, { checking: false, check: { ok, blockers: blockers.slice(0, 5), tips: tips.slice(0, 5) } })
+    } catch (err) {
+      update(id, { checking: false, error: describeRequestError(t, err, t('listingUpload.uploadError')) })
+    }
+  }
+
   const runConfirmed = async () => {
     const ids = confirm ?? []
     setConfirm(null)
@@ -469,6 +524,7 @@ export default function ListingUpload() {
             platform={platform}
             onChange={(draft) => update(item.id, { draft })}
             onUpload={() => setConfirm([item.id])}
+            onCheck={() => checkOne(item.id)}
             categoryChoices={item.draft ? choicesFor(item.draft) : []}
             onCategory={(categoryId) => loadFields(item.id, categoryId)}
           />

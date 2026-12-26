@@ -78,7 +78,7 @@ export function shopeeDraftFromItem(item, models) {
     itemId: String(item.item_id),
     title: item.item_name ?? '',
     description: shopeeDescription(item),
-    images: (item.image?.image_url_list ?? []).slice(0, 8),
+    images: item.image?.image_url_list ?? [],
     tiers: tiers.map(({ name, options }) => ({ name, options })),
     variants,
     weightKg: num(item.weight) || 0.5,
@@ -206,6 +206,32 @@ async function lazadaImage(host, token, url) {
   return body.data?.image?.url;
 }
 
+// Sends photos one by one and keeps the ones the platform accepts. A photo it
+// refuses (e.g. smaller than its minimum size) is skipped, not fatal, unless
+// none are accepted.
+async function usablePhotos(sources, max, send) {
+  const urls = [];
+  let skipped = 0;
+  let firstError = null;
+  for (const src of [...new Set(sources ?? [])]) {
+    if (urls.length >= max) break;
+    try {
+      const out = await send(src);
+      if (out) urls.push(out);
+      else skipped += 1;
+    } catch (err) {
+      skipped += 1;
+      firstError ??= err;
+      console.warn('[listing-upload] photo skipped', err.message);
+    }
+  }
+  if (urls.length === 0) {
+    if (firstError) throw firstError;
+    throw badInput('This product has no photos to upload');
+  }
+  return { urls, skipped };
+}
+
 function cleanText(s, max) {
   return String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
@@ -281,12 +307,11 @@ export function lazadaPayload(draft, imageUrls, variantImageUrls) {
 
 async function lazadaUpload(store, draft) {
   const { host, token } = await lazadaContext(store);
-  const imageUrls = [];
-  for (const url of (draft.images ?? []).slice(0, 8)) {
-    imageUrls.push(await lazadaImage(host, token, url));
+  const { urls: imageUrls, skipped } = await usablePhotos(draft.images, 8, async (url) => {
+    const out = await lazadaImage(host, token, url);
     await sleep(250);
-  }
-  if (imageUrls.length === 0) throw badInput('This product has no photos to upload');
+    return out;
+  });
   // One photo per first-option value, as Lazada shows option photos.
   const optionImage = new Map();
   const variantImageUrls = [];
@@ -308,6 +333,7 @@ async function lazadaUpload(store, draft) {
     productId: String(body.data?.item_id ?? ''),
     skus: (body.data?.sku_list ?? []).length,
     draft: false,
+    skippedPhotos: skipped,
   };
 }
 
@@ -322,7 +348,11 @@ async function tiktokContext(store) {
 async function tiktokSuggest(store, title) {
   const { cipher, token } = await tiktokContext(store);
   try {
-    const data = await tiktokCall('POST', '/product/202309/categories/recommend', cipher, token, {}, { product_title: title });
+    const data = await tiktokCall('POST', '/product/202309/categories/recommend', cipher, token, {}, {
+      product_title: title,
+      // All-region (global) shops only accept V2 categories.
+      category_version: 'v2',
+    });
     const cats = data.data?.categories ?? [];
     const leaf = cats.find((c) => c.is_leaf) ?? cats[cats.length - 1];
     const id = data.data?.leaf_category_id ?? leaf?.id;
@@ -373,6 +403,7 @@ export function tiktokBody(draft, imageUris, warehouseId) {
   const tiers = draft.tiers ?? [];
   return {
     save_mode: 'AS_DRAFT',
+    category_version: 'v2',
     title: cleanText(draft.title, 255),
     description: htmlParagraphs(draft.description) || `<p>${cleanText(draft.title, 255)}</p>`,
     category_id: String(draft.categoryId),
@@ -393,14 +424,34 @@ export function tiktokBody(draft, imageUris, warehouseId) {
   };
 }
 
-async function tiktokUpload(store, draft) {
+async function tiktokReadyBody(store, draft) {
   const { cipher, token } = await tiktokContext(store);
-  const uris = [];
-  for (const url of (draft.images ?? []).slice(0, 9)) uris.push(await tiktokImage(cipher, token, url));
-  if (uris.length === 0) throw badInput('This product has no photos to upload');
+  const { urls: uris, skipped } = await usablePhotos(draft.images, 9, (url) => tiktokImage(cipher, token, url));
   const warehouseId = await tiktokWarehouse(cipher, token);
-  const data = await tiktokCall('POST', '/product/202309/products', cipher, token, {}, tiktokBody(draft, uris, warehouseId));
-  return { platform: 'tiktok', productId: String(data.data?.product_id ?? ''), skus: (data.data?.skus ?? []).length, draft: true };
+  return { cipher, token, skipped, body: tiktokBody(draft, uris, warehouseId) };
+}
+
+// Asks TikTok to check a listing without creating anything.
+export async function checkListing(targetStore, draft) {
+  validateDraft(draft);
+  if (targetStore.platform !== 'tiktok') throw badInput('Only TikTok listings can be checked before upload');
+  const { cipher, token, body } = await tiktokReadyBody(targetStore, draft);
+  const checkBody = { ...body };
+  delete checkBody.save_mode;
+  const data = await tiktokCall('POST', '/product/202309/products/listing_check', cipher, token, {}, checkBody);
+  return data.data ?? {};
+}
+
+async function tiktokUpload(store, draft) {
+  const { cipher, token, body, skipped } = await tiktokReadyBody(store, draft);
+  const data = await tiktokCall('POST', '/product/202309/products', cipher, token, {}, body);
+  return {
+    platform: 'tiktok',
+    productId: String(data.data?.product_id ?? ''),
+    skus: (data.data?.skus ?? []).length,
+    draft: true,
+    skippedPhotos: skipped,
+  };
 }
 
 /* ---------------------------------- Entry ---------------------------------- */
