@@ -39,7 +39,7 @@ import {
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
 import { loadCatalog } from './_lib/listingCatalog.js';
-import { prepareListing, uploadListing, categoryFields } from './_lib/listingUpload.js';
+import { prepareListing, uploadListing, categoryFields, checkListing } from './_lib/listingUpload.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -1023,6 +1023,11 @@ async function handleListings(req, res) {
     if (op === 'upload') {
       const result = await uploadListing(store, req.body?.draft);
       console.log(`[listing-upload] ${store.platform} ${store.id} created ${result.productId} from Shopee ${req.body?.draft?.itemId}`);
+      return res.status(200).json({ success: true, result });
+    }
+    // { op: 'check', store_id: target, draft } -> TikTok checks the listing; creates nothing
+    if (op === 'check') {
+      const result = await checkListing(store, req.body?.draft);
       return res.status(200).json({ success: true, result });
     }
     // { op: 'category_fields', store_id: target, category_id } -> Lazada's required fields for it (reads only)

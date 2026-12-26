@@ -1400,6 +1400,7 @@ export default {
     toastFailed: 'Upload failed: {{title}}. See the red message on its card.',
     failedLine: 'Not uploaded: {{error}}',
     retry: 'Try again',
+    skippedPhotos: '{{count}} photo(s) were skipped because the platform refused them (often too small).',
     cancel: 'Cancel',
     confirm: 'Upload',
   },

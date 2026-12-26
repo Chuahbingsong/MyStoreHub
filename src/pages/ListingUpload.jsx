@@ -229,6 +229,7 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
             {item.result.draft
               ? t('listingUpload.doneDraft', { id: item.result.productId })
               : t('listingUpload.doneLive', { id: item.result.productId })}
+            {item.result.skippedPhotos > 0 && ` ${t('listingUpload.skippedPhotos', { count: item.result.skippedPhotos })}`}
           </p>
         ) : (
           <Button

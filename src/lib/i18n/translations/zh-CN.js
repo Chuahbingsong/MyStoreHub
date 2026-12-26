@@ -1323,6 +1323,7 @@ export default {
     toastFailed: '上传失败：{{title}}。请看商品卡上的红色提示。',
     failedLine: '未上传：{{error}}',
     retry: '重试',
+    skippedPhotos: '有 {{count}} 张图片被平台拒绝（通常是太小），已跳过。',
     cancel: '取消',
     confirm: '上传',
   },

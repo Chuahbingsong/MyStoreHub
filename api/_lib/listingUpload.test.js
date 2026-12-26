@@ -48,6 +48,7 @@ test('tiktok body is a draft with MYR prices and warehouse stock', () => {
   const d = { ...shopeeDraftFromItem(item, models), categoryId: '999' }
   const b = tiktokBody(d, ['uri1'], 'wh1')
   assert.equal(b.save_mode, 'AS_DRAFT')
+  assert.equal(b.category_version, 'v2')
   assert.deepEqual(b.skus[0].price, { amount: '20.00', currency: 'MYR' })
   assert.deepEqual(b.skus[0].inventory, [{ warehouse_id: 'wh1', quantity: 7 }])
   assert.deepEqual(b.skus[0].sales_attributes, [{ name: 'Colour', value_name: 'Red' }])
