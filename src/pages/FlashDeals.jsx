@@ -1999,6 +1999,330 @@ function CopySheet({
   )
 }
 
+/**
+ * Copy several ticked deals at once. Each deal goes into the chosen slots of
+ * ITS OWN store (no cross-store mapping here); a store only gets the slots
+ * that are free there. One deal per store: if two ticked deals share a store,
+ * the first one is copied and the other is listed as skipped.
+ */
+function MultiCopySheet({ open, sales, onClose, onConfirm, onStop, copying, entries, consumedSlotIds, nowMs, tickMs }) {
+  const { t } = useTranslation()
+  const [slots, setSlots] = useState(null)
+  const [takenByStore, setTakenByStore] = useState(() => new Map())
+  const [slotsError, setSlotsError] = useState(null)
+  const [chosen, setChosen] = useState([])
+  const [pickerOpen, setPickerOpen] = useState(false)
+  const [pickerSeq, setPickerSeq] = useState(0)
+
+  // First ticked deal per store, in list order; the rest are shown as skipped.
+  const { picked: deals, sameStore } = useMemo(() => {
+    const seen = new Set()
+    const picked = []
+    const sameStore = []
+    for (const s of sales ?? []) {
+      if (seen.has(s.store_id)) sameStore.push(s)
+      else {
+        seen.add(s.store_id)
+        picked.push(s)
+      }
+    }
+    return { picked, sameStore }
+  }, [sales])
+  const storeKey = deals.map((d) => d.store_id).join(',')
+
+  const loadSlots = useCallback(async () => {
+    setSlots(null)
+    setSlotsError(null)
+    const storeIds = storeKey ? storeKey.split(',') : []
+    if (storeIds.length === 0) return { slots: [], taken: new Map() }
+    const nowIso = new Date().toISOString()
+    const [
+      { data: allSlots, error: slotsErr },
+      { data: taken, error: takenErr },
+      { data: renewTaken, error: renewErr },
+    ] = await Promise.all([
+      selectAllPaged('flashDeals.slots', (from, to) =>
+        supabase
+          .from('flash_sale_slots')
+          .select('timeslot_id, start_time, end_time')
+          .gt('start_time', nowIso)
+          .order('start_time')
+          .range(from, to)
+      ),
+      supabase.from('flash_sales').select('store_id, timeslot_id').in('store_id', storeIds).gt('end_time', nowIso),
+      supabase
+        .from('flash_sale_renew_attempts')
+        .select('store_id, timeslot_id')
+        .in('store_id', storeIds)
+        .in('status', ['pending', 'success', 'partial', 'unverified']),
+    ])
+    const renewMissing = renewErr?.code === 'PGRST205' || renewErr?.code === '42P01'
+    const err = slotsErr || takenErr || (renewMissing ? null : renewErr)
+    if (err) return { error: err }
+    const takenMap = new Map(storeIds.map((id) => [id, new Set()]))
+    for (const r of [...(taken ?? []), ...(renewTaken ?? [])]) takenMap.get(r.store_id)?.add(String(r.timeslot_id))
+    return { slots: allSlots ?? [], taken: takenMap }
+  }, [storeKey])
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    ;(async () => {
+      setChosen([])
+      setPickerOpen(false)
+      const result = await loadSlots()
+      if (cancelled) return
+      if (result.error) setSlotsError(result.error.message || t('flashDeals.copy.loadSlotsError'))
+      else {
+        setTakenByStore(result.taken)
+        setSlots(result.slots)
+      }
+    })()
+    return () => {
+      cancelled = true
+    }
+  }, [open, loadSlots, t])
+
+  const freeFor = useCallback(
+    (sid, slotId) => !takenByStore.get(sid)?.has(slotId) && !consumedSlotIds.has(`${sid}:${slotId}`),
+    [takenByStore, consumedSlotIds]
+  )
+  const pickerSlots = useMemo(
+    () =>
+      (slots ?? []).filter((s) => deals.some((d) => !takenByStore.get(d.store_id)?.has(String(s.timeslot_id)))),
+    [slots, deals, takenByStore]
+  )
+  const consumedAll = useMemo(() => {
+    const out = new Set()
+    for (const s of pickerSlots) {
+      const id = String(s.timeslot_id)
+      if (!deals.some((d) => freeFor(d.store_id, id))) out.add(id)
+    }
+    return out
+  }, [pickerSlots, deals, freeFor])
+  const slotNotes = useMemo(() => {
+    const out = new Map()
+    if (deals.length < 2) return out
+    for (const s of pickerSlots) {
+      const id = String(s.timeslot_id)
+      const n = deals.filter((d) => freeFor(d.store_id, id)).length
+      if (n > 0 && n < deals.length) out.set(id, t('flashDeals.copy.freeInStores', { count: n, total: deals.length }))
+    }
+    return out
+  }, [pickerSlots, deals, freeFor, t])
+
+  const slotsById = useMemo(() => new Map(pickerSlots.map((s) => [String(s.timeslot_id), s])), [pickerSlots])
+  const chosenSlots = useMemo(
+    () =>
+      chosen
+        .map((id) => slotsById.get(id))
+        .filter(Boolean)
+        .sort((a, b) => new Date(a.start_time) - new Date(b.start_time)),
+    [chosen, slotsById]
+  )
+
+  const jobs = useMemo(() => {
+    const out = []
+    for (const d of deals) {
+      if ((d.enabled_model_count ?? 1) === 0) continue
+      for (const slot of chosenSlots) {
+        if (freeFor(d.store_id, String(slot.timeslot_id))) {
+          out.push({ sale: d, storeId: d.store_id, storeName: d.stores?.shop_name ?? '', slot, pairs: null })
+        }
+      }
+    }
+    return out
+  }, [deals, chosenSlots, freeFor])
+  const jobStores = new Set(jobs.map((j) => j.storeId)).size
+  const canConfirm = COPY_ENABLED && jobs.length > 0 && !copying
+  const done = entries.length > 0 && !copying
+
+  return (
+    <Sheet open={open} onOpenChange={(o) => !o && !copying && onClose()}>
+      <SheetContent
+        side="bottom"
+        showCloseButton={!copying}
+        closeButtonClassName={SHEET_CLOSE_SAFE_TOP}
+        className="!h-screen w-full gap-0 rounded-t-2xl border-[#E8E6E1] bg-white p-0"
+      >
+        <SheetHeader className="border-b border-[#E8E6E1] px-4 pb-4 pt-safe-header pr-12">
+          <SheetTitle className="text-[#1F2937]">{t('flashDeals.copy.multiTitle', { count: deals.length })}</SheetTitle>
+          <p className="text-xs text-[#6B7280]">{t('flashDeals.copy.multiSubtitle')}</p>
+        </SheetHeader>
+
+        <div className="flex-1 overflow-y-auto px-4 pb-8">
+          {/* ---- the ticked deals ---- */}
+          <div className="mt-3 rounded-xl border border-[#E8E6E1] bg-white">
+            {deals.map((d) => {
+              const count = chosenSlots.filter((sl) => freeFor(d.store_id, String(sl.timeslot_id))).length
+              return (
+                <div key={d.id} className="flex items-center gap-2 border-b border-[#ECECEC] px-3 py-2.5 last:border-b-0">
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-xs font-medium text-[#1F2937]">{d.stores?.shop_name}</p>
+                    <p className="truncate text-[10px] text-gray-500">
+                      {t('flashDeals.copy.fromSlot', { slot: slotLabel(d) })} ·{' '}
+                      {t('flashDeals.copy.multiItems', {
+                        items: d.enabled_item_count_derived ?? 0,
+                        variants: d.enabled_model_count ?? 0,
+                      })}
+                    </p>
+                  </div>
+                  {chosenSlots.length > 0 && (
+                    <span className="shrink-0 text-[10px] text-gray-500">
+                      {count === chosenSlots.length
+                        ? t('flashDeals.copy.planSlotsAll', { count })
+                        : t('flashDeals.copy.planSlotsSome', { count, total: chosenSlots.length })}
+                    </span>
+                  )}
+                </div>
+              )
+            })}
+          </div>
+          {sameStore.length > 0 && (
+            <p className="mt-1.5 text-[11px] leading-snug text-yellow-800">
+              {t('flashDeals.copy.sameStoreSkipped', {
+                deals: sameStore.map((s) => `${s.stores?.shop_name} ${slotLabel(s)}`).join(', '),
+              })}
+            </p>
+          )}
+          <p className="mt-1.5 text-[10px] leading-snug text-gray-500">{t('flashDeals.copy.pricesNote')}</p>
+
+          {/* ---- slots ---- */}
+          <div className="mt-3">
+            {slotsError ? (
+              <div className="rounded-xl border border-red-200 bg-red-50 p-3">
+                <p className="text-xs font-medium text-red-700">{t('flashDeals.copy.loadSlotsError')}</p>
+                <p className="mt-0.5 text-[11px] text-red-700">{slotsError}</p>
+              </div>
+            ) : (
+              <button
+                type="button"
+                onClick={() => {
+                  setPickerSeq((n) => n + 1)
+                  setPickerOpen(true)
+                }}
+                disabled={copying || slots === null}
+                className={cn(
+                  'flex w-full items-center justify-center gap-2 rounded-xl px-4 py-3 text-sm font-medium transition-colors',
+                  copying || slots === null
+                    ? 'cursor-not-allowed bg-[#F3F4F6] text-gray-400'
+                    : chosenSlots.length > 0
+                      ? 'border border-[#2563EB]/30 bg-[#2563EB]/5 text-[#2563EB] active:bg-[#2563EB]/10'
+                      : 'bg-[#2563EB] text-white active:bg-[#2563EB]/90'
+                )}
+              >
+                <CalendarClock className="h-4 w-4 shrink-0" />
+                {slots === null
+                  ? t('flashDeals.copy.loadingSlots')
+                  : chosenSlots.length === 0
+                    ? t('flashDeals.copy.chooseSlot')
+                    : t('flashDeals.copy.changeSlots', { count: chosenSlots.length })}
+              </button>
+            )}
+
+            {chosenSlots.length > 0 && (
+              <div className="mt-2.5 flex flex-wrap gap-1.5">
+                {chosenSlots.map((s) => {
+                  const id = String(s.timeslot_id)
+                  const bucket = RISK_BUCKETS.find((b) => b.key === slotRisk(s, nowMs))
+                  return (
+                    <span
+                      key={id}
+                      className="flex items-center gap-1.5 rounded-full border border-[#E8E6E1] bg-white py-1 pl-2 pr-1 text-[11px] tabular-nums text-[#1F2937]"
+                    >
+                      <span className={cn('h-1.5 w-1.5 shrink-0 rounded-full', bucket.dot)} />
+                      {slotLabel(s)}
+                      <button
+                        type="button"
+                        onClick={() => setChosen((prev) => prev.filter((c) => c !== id))}
+                        disabled={copying}
+                        aria-label={t('flashDeals.copy.removeSlot', { slot: slotLabel(s) })}
+                        className="flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-gray-400 active:bg-[#F3F4F6] disabled:opacity-40"
+                      >
+                        <X className="h-3 w-3" />
+                      </button>
+                    </span>
+                  )
+                })}
+              </div>
+            )}
+            {chosenSlots.some((s) => slotRisk(s, nowMs) === 'near') && (
+              <p className="mt-2 text-[11px] leading-snug text-yellow-800">{t('flashDeals.copy.nearTermWarning')}</p>
+            )}
+          </div>
+
+          {entries.length > 0 && (
+            <div className="mt-4">
+              <p className="mb-1.5 text-xs font-medium text-[#1F2937]">
+                {copying ? t('flashDeals.copy.copyingHeading') : t('flashDeals.copy.resultsHeading')} ·{' '}
+                {t('flashDeals.copy.slotCount', { count: entries.length })}
+              </p>
+              <div className="space-y-2">
+                {entries.map((e) => (
+                  <CopySlotResult key={e.key} entry={e} tickMs={tickMs} />
+                ))}
+              </div>
+            </div>
+          )}
+        </div>
+
+        <div className="border-t border-[#E8E6E1] bg-white px-4 py-3">
+          {copying ? (
+            <button
+              type="button"
+              onClick={onStop}
+              className="w-full rounded-xl border border-[#E8E6E1] px-4 py-2.5 text-sm font-medium text-[#6B7280] active:bg-[#F3F4F6]"
+            >
+              {t('flashDeals.copy.stopAfterCurrent')}
+            </button>
+          ) : done ? (
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-full rounded-xl bg-[#2563EB] px-4 py-2.5 text-sm font-medium text-white active:bg-[#2563EB]/90"
+            >
+              {t('flashDeals.copy.done')}
+            </button>
+          ) : (
+            <button
+              type="button"
+              disabled={!canConfirm}
+              onClick={() => onConfirm(deals[0], jobs)}
+              className={cn(
+                'flex w-full items-center justify-center gap-2 rounded-xl px-4 py-2.5 text-sm font-medium transition-colors',
+                !canConfirm ? 'cursor-not-allowed bg-[#F3F4F6] text-gray-400' : 'bg-[#2563EB] text-white active:bg-[#2563EB]/90'
+              )}
+            >
+              <Check className="h-4 w-4 shrink-0" />
+              {chosenSlots.length === 0
+                ? t('flashDeals.copy.chooseSlotFirst')
+                : jobStores > 1
+                  ? t('flashDeals.copy.createDealsStores', { count: jobs.length, stores: jobStores })
+                  : t('flashDeals.copy.createDeals', { count: jobs.length })}
+            </button>
+          )}
+          {copying && <p className="mt-1.5 text-center text-[10px] text-gray-500">{t('flashDeals.copy.keepOpen')}</p>}
+        </div>
+      </SheetContent>
+
+      <SlotPickerDialog
+        key={pickerSeq}
+        open={pickerOpen}
+        onOpenChange={setPickerOpen}
+        slots={slots === null ? null : pickerSlots}
+        consumedSlotIds={consumedAll}
+        slotNotes={slotNotes}
+        selected={chosen}
+        nowMs={nowMs}
+        onConfirm={(ids) => {
+          setChosen(ids)
+          setPickerOpen(false)
+        }}
+      />
+    </Sheet>
+  )
+}
+
 export default function FlashDeals() {
   const { t, locale } = useTranslation()
   const [sales, setSales] = useState([])
@@ -2007,6 +2331,8 @@ export default function FlashDeals() {
   const [openSaleId, setOpenSaleId] = useState(null)
   const [expandedId, setExpandedId] = useState(null)
   const [copySaleId, setCopySaleId] = useState(null)
+  // Ticked deals being copied together (ids, in list order), or null.
+  const [multiCopyIds, setMultiCopyIds] = useState(null)
   // One entry per slot in the running/finished batch. Never collapsed into a
   // single verdict — see CopySlotResult.
   const [copyEntries, setCopyEntries] = useState([])
@@ -2380,7 +2706,7 @@ export default function FlashDeals() {
               'Content-Type': 'application/json',
             },
             body: JSON.stringify({
-              source_row_id: sale.id,
+              source_row_id: (job.sale ?? sale).id,
               timeslot_id: slot.timeslot_id,
               ...(job.pairs ? { target_store_id: job.storeId, pairs: job.pairs } : {}),
             }),
@@ -2458,7 +2784,8 @@ export default function FlashDeals() {
       if (!COPY_ENABLED || !sale || jobs.length === 0) return
       copyStopRef.current = false
       setTickMs(Date.now())
-      const multi = new Set(jobs.map((j) => j.storeId)).size > 1 || jobs.some((j) => j.storeId !== sale.store_id)
+      const multi =
+        new Set(jobs.map((j) => j.storeId)).size > 1 || jobs.some((j) => j.storeId !== sale.store_id || j.sale)
       setCopyEntries(
         jobs.map((j) => ({
           key: `${j.storeId}:${j.slot.timeslot_id}`,
@@ -2658,13 +2985,28 @@ export default function FlashDeals() {
           <span className="text-xs text-[#2563EB]">
             {t('flashDeals.selectedCount', { count: selectedIds.size })}
           </span>
-          <button
-            type="button"
-            onClick={() => setSelectedIds(new Set())}
-            className="text-xs text-[#2563EB] underline"
-          >
-            {t('flashDeals.clear')}
-          </button>
+          <div className="flex items-center gap-3">
+            {COPY_ENABLED && (
+              <button
+                type="button"
+                onClick={() => {
+                  setCopyEntries([])
+                  setMultiCopyIds(sales.filter((s) => selectedIds.has(s.id)).map((s) => s.id))
+                }}
+                className="flex items-center gap-1 rounded-lg bg-[#2563EB] px-2.5 py-1 text-xs font-medium text-white active:bg-[#2563EB]/90"
+              >
+                <CopyIcon className="h-3.5 w-3.5" />
+                {t('flashDeals.copySelected', { count: selectedIds.size })}
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-xs text-[#2563EB] underline"
+            >
+              {t('flashDeals.clear')}
+            </button>
+          </div>
         </div>
       )}
 
@@ -2835,6 +3177,21 @@ export default function FlashDeals() {
         saving={savingTemplate}
         onCancel={() => setTemplateConfirmSale(null)}
         onConfirm={handleSetTemplate}
+      />
+
+      <MultiCopySheet
+        open={!!multiCopyIds}
+        sales={(multiCopyIds ?? []).map((id) => sales.find((s) => s.id === id)).filter(Boolean)}
+        onClose={() => setMultiCopyIds(null)}
+        onConfirm={handleCopyBatch}
+        onStop={() => {
+          copyStopRef.current = true
+        }}
+        copying={copying}
+        entries={copyEntries}
+        consumedSlotIds={consumedSlotIds}
+        nowMs={nowMs}
+        tickMs={tickMs}
       />
 
       <CopySheet
