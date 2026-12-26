@@ -76,7 +76,7 @@ function Field({ label, children }) {
 
 const inputCls = 'mt-0.5 w-full rounded-md border border-[#E5E7EB] bg-white px-2 py-1.5 text-xs'
 
-function ProductCard({ item, settings, platform, onChange, onUpload, categoryChoices, onCategory }) {
+function ProductCard({ item, settings, platform, onChange, onUpload, onCheck, categoryChoices, onCategory }) {
   const { t } = useTranslation()
   const [showAll, setShowAll] = useState(false)
   const d = item.draft
@@ -232,6 +232,31 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
             {item.result.skippedPhotos > 0 && ` ${t('listingUpload.skippedPhotos', { count: item.result.skippedPhotos })}`}
           </p>
         ) : (
+          <>
+          {platform === 'tiktok' && (
+            <>
+              <Button
+                size="sm"
+                variant="outline"
+                className="w-full gap-1.5"
+                disabled={item.checking || item.uploading || !d.categoryId}
+                onClick={onCheck}
+              >
+                {item.checking ? <Loader2 className="h-4 w-4 animate-spin" /> : <CheckCircle2 className="h-4 w-4" />}
+                {item.checking ? t('listingUpload.checking') : t('listingUpload.check')}
+              </Button>
+              {item.check && (
+                <p
+                  className={cn(
+                    'rounded-md px-2 py-1.5 text-xs',
+                    item.check.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
+                  )}
+                >
+                  {item.check.ok ? t('listingUpload.checkOk') : t('listingUpload.checkProblems', { list: item.check.problems.join('; ') })}
+                </p>
+              )}
+            </>
+          )}
           <Button
             size="sm"
             className="w-full gap-1.5"
@@ -249,6 +274,7 @@ function ProductCard({ item, settings, platform, onChange, onUpload, categoryCho
                   ? t('listingUpload.uploadDraft')
                   : t('listingUpload.upload')}
           </Button>
+          </>
         )}
       </div>
     </div>
@@ -392,6 +418,32 @@ export default function ListingUpload() {
     }
   }
 
+  // Asks TikTok to check the listing. Creates nothing on the shop.
+  const checkOne = async (id) => {
+    const item = items.find((x) => x.id === id)
+    if (!item?.draft) return
+    update(id, { checking: true, check: null, error: null })
+    try {
+      const { result } = await post({ op: 'check', store_id: targetId, draft: { ...item.draft, ...settings } })
+      const problems = []
+      const walk = (v) => {
+        if (!v) return
+        if (typeof v === 'string') return problems.push(v)
+        if (Array.isArray(v)) return v.forEach(walk)
+        if (typeof v === 'object') {
+          if (v.reason || v.message || v.description) problems.push(v.reason || v.message || v.description)
+          else Object.values(v).forEach(walk)
+        }
+      }
+      walk(result.fail_reasons)
+      walk(result.diagnoses)
+      const ok = String(result.check_result ?? '').toUpperCase() !== 'FAILED' && problems.length === 0
+      update(id, { checking: false, check: { ok, problems: problems.slice(0, 6) } })
+    } catch (err) {
+      update(id, { checking: false, error: describeRequestError(t, err, t('listingUpload.uploadError')) })
+    }
+  }
+
   const runConfirmed = async () => {
     const ids = confirm ?? []
     setConfirm(null)
@@ -470,6 +522,7 @@ export default function ListingUpload() {
             platform={platform}
             onChange={(draft) => update(item.id, { draft })}
             onUpload={() => setConfirm([item.id])}
+            onCheck={() => checkOne(item.id)}
             categoryChoices={item.draft ? choicesFor(item.draft) : []}
             onCategory={(categoryId) => loadFields(item.id, categoryId)}
           />
