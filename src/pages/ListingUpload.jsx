@@ -252,7 +252,10 @@ function ProductCard({ item, settings, platform, onChange, onUpload, onCheck, ca
                     item.check.ok ? 'bg-emerald-50 text-emerald-700' : 'bg-amber-50 text-amber-800'
                   )}
                 >
-                  {item.check.ok ? t('listingUpload.checkOk') : t('listingUpload.checkProblems', { list: item.check.problems.join('; ') })}
+                  {item.check.ok ? t('listingUpload.checkOk') : t('listingUpload.checkProblems', { list: item.check.blockers.join(' ') })}
+                  {item.check.tips.length > 0 && (
+                    <span className="mt-1 block text-[#6B7280]">{t('listingUpload.checkTips', { list: item.check.tips.join(' ') })}</span>
+                  )}
                 </p>
               )}
             </>
@@ -425,20 +428,19 @@ export default function ListingUpload() {
     update(id, { checking: true, check: null, error: null })
     try {
       const { result } = await post({ op: 'check', store_id: targetId, draft: { ...item.draft, ...settings } })
-      const problems = []
-      const walk = (v) => {
-        if (!v) return
-        if (typeof v === 'string') return problems.push(v)
-        if (Array.isArray(v)) return v.forEach(walk)
-        if (typeof v === 'object') {
-          if (v.reason || v.message || v.description) problems.push(v.reason || v.message || v.description)
-          else Object.values(v).forEach(walk)
-        }
+      const collect = (v, out) => {
+        if (!v) return out
+        if (typeof v === 'string') {
+          // Skip bare codes and field names like SEO_DIAGNOSTIC_ITEM or TITLE.
+          if (!/^[A-Z0-9_]+$/.test(v) && v.trim().split(/\s+/).length > 2) out.push(v.trim())
+        } else if (Array.isArray(v)) v.forEach((x) => collect(x, out))
+        else if (typeof v === 'object') Object.values(v).forEach((x) => collect(x, out))
+        return out
       }
-      walk(result.fail_reasons)
-      walk(result.diagnoses)
-      const ok = String(result.check_result ?? '').toUpperCase() !== 'FAILED' && problems.length === 0
-      update(id, { checking: false, check: { ok, problems: problems.slice(0, 6) } })
+      const blockers = [...new Set(collect(result.fail_reasons, []))]
+      const tips = [...new Set(collect(result.diagnoses, []))]
+      const ok = String(result.check_result ?? '').toUpperCase() !== 'FAILED' && blockers.length === 0
+      update(id, { checking: false, check: { ok, blockers: blockers.slice(0, 5), tips: tips.slice(0, 5) } })
     } catch (err) {
       update(id, { checking: false, error: describeRequestError(t, err, t('listingUpload.uploadError')) })
     }

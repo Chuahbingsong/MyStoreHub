@@ -213,7 +213,7 @@ async function usablePhotos(sources, max, send) {
   const urls = [];
   let skipped = 0;
   let firstError = null;
-  for (const src of sources ?? []) {
+  for (const src of [...new Set(sources ?? [])]) {
     if (urls.length >= max) break;
     try {
       const out = await send(src);
