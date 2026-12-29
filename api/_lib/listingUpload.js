@@ -219,19 +219,29 @@ export function tiktokProductAttributes(draft) {
   return out;
 }
 
-// The category's own variation names (e.g. color_family, size), required ones
-// first. Lazada refuses a product whose variations don't use them.
-async function lazadaSaleNames(host, token, categoryId) {
+// Required variation attributes the product's own variations don't cover,
+// each with one allowed value (MULTICOLOR / Multicolor where offered).
+async function lazadaRequiredSaleDefaults(host, token, categoryId, tiers) {
   try {
     const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: categoryId, language_code: 'en_US' }, Date.now() + 20_000);
-    return (body.data ?? [])
-      .filter((a) => Number(a.is_sale_prop) === 1)
-      .sort((x, y) => Number(y.is_mandatory) - Number(x.is_mandatory))
-      .map((a) => a.name);
+    return requiredSaleDefaults(body.data ?? [], tiers);
   } catch (err) {
     console.warn('[listing-upload] lazada sale props failed', err.message);
-    return [];
+    return {};
   }
+}
+
+export function requiredSaleDefaults(attributes, tiers) {
+  const used = new Set((tiers ?? []).map((t) => String(t.name).toLowerCase()));
+  const out = {};
+  for (const a of attributes) {
+    if (Number(a.is_sale_prop) !== 1 || Number(a.is_mandatory) !== 1) continue;
+    if (used.has(String(a.name).toLowerCase())) continue;
+    const opts = (a.options ?? []).map((o) => o.name).filter(Boolean);
+    const pick = opts.find((o) => /^multi\s*colou?r$/i.test(o)) ?? opts.find((o) => /^as picture$/i.test(o)) ?? opts[0];
+    if (pick) out[a.name] = pick;
+  }
+  return out;
 }
 
 // The category's variation attributes and their allowed values, so the page
@@ -356,12 +366,7 @@ function lazadaTiers(tiers, saleNames) {
   });
 }
 
-export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = [], { needVariation = false } = {}) {
-  // Some categories insist on a variation (e.g. color_family) even for a
-  // product with one option. Then the single SKU becomes "As Picture".
-  if (needVariation && !(draft.tiers ?? []).length && draft.variants.length === 1 && saleNames[0]) {
-    draft = { ...draft, tiers: [{ name: saleNames[0], options: ['As Picture'] }], variants: [{ ...draft.variants[0], options: ['As Picture'] }] };
-  }
+export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = [], { skuDefaults = {} } = {}) {
   const tiers = lazadaTiers(draft.tiers ?? [], saleNames);
   // Lazada wants a photo on every SKU or on none.
   const anyImage = variantImageUrls.some(Boolean);
@@ -392,6 +397,11 @@ export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = []
         };
         for (const k of draft.skuAttributes ?? []) {
           if (draft.attributes?.[k]) sku[k] = draft.attributes[k];
+        }
+        // A variation attribute the category requires but the product doesn't
+        // vary by (e.g. color_family) gets one allowed value on every SKU.
+        for (const [k, v] of Object.entries(skuDefaults)) {
+          if (sku[k] == null) sku[k] = v;
         }
         if (tiers.length) {
           sku.saleProp = Object.fromEntries(tiers.map((t, ti) => [t.name, t.map.get(v.options[ti]) ?? lazadaOption(v.options[ti])]));
@@ -433,24 +443,12 @@ async function lazadaUpload(store, draft) {
     }
     variantImageUrls.push(url);
   }
-  let saleNames = (draft.tiers ?? []).length ? await lazadaSaleNames(host, token, String(draft.categoryId)) : [];
-  let needVariation = false;
-  let body;
-  for (let attempt = 0; ; attempt += 1) {
-    const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls, saleNames, { needVariation }));
-    try {
-      body = await lazadaPost(host, '/product/create', token, { payload }, Date.now() + 40_000);
-      break;
-    } catch (err) {
-      // Lazada names the variation it wants ("...color_family This sales
-      // property is required"). Try once more using that name.
-      const m = /PROP_REQUIRED:\d*([a-z_]+)\s+This sales property is required/i.exec(err.message ?? '');
-      if (!m || attempt > 0) throw err;
-      saleNames = [m[1], ...saleNames.filter((n) => n !== m[1])];
-      needVariation = true;
-      console.warn(`[listing-upload] lazada wants variation ${m[1]}, retrying`);
-    }
-  }
+  // Keep the product's own variation names (Lazada takes custom ones). A
+  // variation attribute the category requires, like color_family, is filled
+  // with one allowed value ("MULTICOLOR" where offered) on every SKU.
+  const skuDefaults = await lazadaRequiredSaleDefaults(host, token, String(draft.categoryId), draft.tiers ?? []);
+  const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls, [], { skuDefaults }));
+  const body = await lazadaPost(host, '/product/create', token, { payload }, Date.now() + 40_000);
   return {
     platform: 'lazada',
     productId: String(body.data?.item_id ?? ''),
