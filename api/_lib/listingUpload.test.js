@@ -59,3 +59,20 @@ test('validate refuses a draft without category or price', () => {
   assert.throws(() => validateDraft(d), /category/)
   assert.throws(() => validateDraft({ ...d, categoryId: '1', variants: [{ price: 0, options: [] }] }), /price/)
 })
+
+test('tiktok body sends required attributes by value id, or as free text', () => {
+  const d = {
+    ...shopeeDraftFromItem(item, models),
+    categoryId: '600001',
+    required: [
+      { name: '101734', label: 'Contains Dangerous Goods?', values: [{ id: '1', name: 'Yes' }, { id: '2', name: 'No' }] },
+      { name: '100433', label: 'Umur Yang Disyorkan', values: [], custom: true },
+    ],
+    attributes: { 101734: 'No', 100433: '3+' },
+  }
+  const b = tiktokBody(d, ['uri1'], 'wh1')
+  assert.deepEqual(b.product_attributes, [
+    { id: '101734', values: [{ id: '2' }] },
+    { id: '100433', values: [{ name: '3+' }] },
+  ])
+})
