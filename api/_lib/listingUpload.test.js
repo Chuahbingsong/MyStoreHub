@@ -101,3 +101,10 @@ test('lazada option: at most 20 characters, no emoji', () => {
   assert.equal(lazadaOption('Bumblebee Upgrade Version Big 🔥🔥'), 'Bumblebee Upgrade Ve')
   assert.ok([...lazadaOption('x'.repeat(40))].length <= 20)
 })
+
+test('lazada: a one-option product gets the variation the category requires', () => {
+  const d = { ...shopeeDraftFromItem(item, { tier_variation: [], model: [] }), categoryId: '10174', variants: [{ sku: 'K1', options: [], price: 20, stock: 3, image: null }], tiers: [] }
+  const p = lazadaPayload(d, ['https://laz/a.jpg'], [null], ['color_family'], { needVariation: true }).Request.Product
+  assert.equal(p.variation.Variation1.name, 'color_family')
+  assert.deepEqual(p.Skus.Sku[0].saleProp, { color_family: 'As Picture' })
+})

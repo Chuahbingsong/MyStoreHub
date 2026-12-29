@@ -337,7 +337,12 @@ function lazadaTiers(tiers, saleNames) {
   });
 }
 
-export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = []) {
+export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = [], { needVariation = false } = {}) {
+  // Some categories insist on a variation (e.g. color_family) even for a
+  // product with one option. Then the single SKU becomes "As Picture".
+  if (needVariation && !(draft.tiers ?? []).length && draft.variants.length === 1 && saleNames[0]) {
+    draft = { ...draft, tiers: [{ name: saleNames[0], options: ['As Picture'] }], variants: [{ ...draft.variants[0], options: ['As Picture'] }] };
+  }
   const tiers = lazadaTiers(draft.tiers ?? [], saleNames);
   // Lazada wants a photo on every SKU or on none.
   const anyImage = variantImageUrls.some(Boolean);
@@ -409,9 +414,24 @@ async function lazadaUpload(store, draft) {
     }
     variantImageUrls.push(url);
   }
-  const saleNames = (draft.tiers ?? []).length ? await lazadaSaleNames(host, token, String(draft.categoryId)) : [];
-  const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls, saleNames));
-  const body = await lazadaPost(host, '/product/create', token, { payload }, Date.now() + 40_000);
+  let saleNames = (draft.tiers ?? []).length ? await lazadaSaleNames(host, token, String(draft.categoryId)) : [];
+  let needVariation = false;
+  let body;
+  for (let attempt = 0; ; attempt += 1) {
+    const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls, saleNames, { needVariation }));
+    try {
+      body = await lazadaPost(host, '/product/create', token, { payload }, Date.now() + 40_000);
+      break;
+    } catch (err) {
+      // Lazada names the variation it wants ("...color_family This sales
+      // property is required"). Try once more using that name.
+      const m = /PROP_REQUIRED:\d*([a-z_]+)\s+This sales property is required/i.exec(err.message ?? '');
+      if (!m || attempt > 0) throw err;
+      saleNames = [m[1], ...saleNames.filter((n) => n !== m[1])];
+      needVariation = true;
+      console.warn(`[listing-upload] lazada wants variation ${m[1]}, retrying`);
+    }
+  }
   return {
     platform: 'lazada',
     productId: String(body.data?.item_id ?? ''),
