@@ -5,7 +5,7 @@ import assert from 'node:assert/strict'
 // supabaseAdmin is created at import time and needs a URL; nothing here uses it.
 process.env.SUPABASE_URL ??= 'http://localhost:54321'
 process.env.SUPABASE_SERVICE_ROLE_KEY ??= 'test-key'
-const { shopeeDraftFromItem, lazadaPayload, tiktokBody, validateDraft } = await import('./listingUpload.js')
+const { shopeeDraftFromItem, lazadaPayload, lazadaOption, requiredSaleDefaults, tiktokBody, validateDraft } = await import('./listingUpload.js')
 
 const item = {
   item_id: 111,
@@ -75,4 +75,40 @@ test('tiktok body sends required attributes by value id, or as free text', () =>
     { id: '101734', values: [{ id: '2' }] },
     { id: '100433', values: [{ name: '3+' }] },
   ])
+})
+
+test('lazada: every SKU gets a photo when any has one', () => {
+  const d = { ...shopeeDraftFromItem(item, models), categoryId: '123' }
+  const p = lazadaPayload(d, ['https://laz/a.jpg'], ['https://laz/r.jpg', null]).Request.Product
+  assert.deepEqual(p.Skus.Sku[1].Images, { Image: ['https://laz/a.jpg'] })
+})
+
+test('lazada: cleans long options and keeps the product variation name', () => {
+  const d = {
+    ...shopeeDraftFromItem(item, models),
+    categoryId: '123',
+    tiers: [{ name: 'Type', options: ['3 color (value set)🔥', 'Blue'] }],
+  }
+  d.variants[0].options = ['3 color (value set)🔥']
+  const p = lazadaPayload(d, ['https://laz/a.jpg'], [null, null], [], { skuDefaults: { color_family: 'MULTICOLOR' } }).Request.Product
+  assert.equal(p.variation.Variation1.name, 'Type')
+  assert.equal(p.variation.Variation1.options.option[0], '3 color (value set)')
+  assert.deepEqual(p.Skus.Sku[0].saleProp, { Type: '3 color (value set)', color_family: 'MULTICOLOR' })
+  assert.equal(p.Skus.Sku[0].color_family, undefined)
+  assert.deepEqual(p.variation.Variation2, { name: 'color_family', hasImage: false, customize: false, options: { option: ['MULTICOLOR'] } })
+  assert.equal(p.Skus.Sku[0].Images, undefined)
+})
+
+test('required sale defaults pick MULTICOLOR and skip what the variations cover', () => {
+  const attrs = [
+    { name: 'color_family', is_sale_prop: 1, is_mandatory: 1, options: [{ name: 'Red' }, { name: 'MULTICOLOR' }] },
+    { name: 'Toy_Size', is_sale_prop: 1, is_mandatory: 0, options: [{ name: '20 cm' }] },
+  ]
+  assert.deepEqual(requiredSaleDefaults(attrs, [{ name: 'Type' }]), { color_family: 'MULTICOLOR' })
+  assert.deepEqual(requiredSaleDefaults(attrs, [{ name: 'color_family' }]), {})
+})
+
+test('lazada option: at most 20 characters, no emoji', () => {
+  assert.equal(lazadaOption('Bumblebee Upgrade Version Big 🔥🔥'), 'Bumblebee Upgrade Ve')
+  assert.ok([...lazadaOption('x'.repeat(40))].length <= 20)
 })
