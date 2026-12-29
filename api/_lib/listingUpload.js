@@ -219,6 +219,21 @@ export function tiktokProductAttributes(draft) {
   return out;
 }
 
+// The category's own variation names (e.g. color_family, size), required ones
+// first. Lazada refuses a product whose variations don't use them.
+async function lazadaSaleNames(host, token, categoryId) {
+  try {
+    const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: categoryId, language_code: 'en_US' }, Date.now() + 20_000);
+    return (body.data ?? [])
+      .filter((a) => Number(a.is_sale_prop) === 1)
+      .sort((x, y) => Number(y.is_mandatory) - Number(x.is_mandatory))
+      .map((a) => a.name);
+  } catch (err) {
+    console.warn('[listing-upload] lazada sale props failed', err.message);
+    return [];
+  }
+}
+
 async function lazadaRequired(host, token, categoryId, deadline) {
   try {
     const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: categoryId, language_code: 'en_US' }, deadline);
@@ -294,8 +309,39 @@ function stockFor(v, draft) {
   return Math.max(0, Math.floor(Number(v.stock) || 0));
 }
 
-export function lazadaPayload(draft, imageUrls, variantImageUrls) {
-  const tiers = draft.tiers ?? [];
+// Lazada caps an option at 20 characters and dislikes emoji, so options are
+// cleaned the same way for the variation list and each SKU's saleProp.
+export function lazadaOption(value) {
+  const clean = String(value ?? '')
+    .replace(/[^\p{L}\p{N}\s()\-+&/.,'#%:x×]/gu, '')
+    .replace(/\s+/g, ' ')
+    .trim();
+  return [...(clean || 'Option')].slice(0, 20).join('').trim();
+}
+
+function lazadaTiers(tiers, saleNames) {
+  return tiers.map((t, ti) => {
+    const seen = new Map();
+    const map = new Map();
+    for (const o of t.options ?? []) {
+      let v = lazadaOption(o);
+      if (seen.has(v)) {
+        const n = seen.get(v) + 1;
+        seen.set(v, n);
+        const tag = ` ${n}`;
+        v = `${[...v].slice(0, 20 - tag.length).join('').trim()}${tag}`;
+      } else seen.set(v, 1);
+      map.set(o, v);
+    }
+    return { name: saleNames?.[ti] || t.name, map, options: [...map.values()] };
+  });
+}
+
+export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = []) {
+  const tiers = lazadaTiers(draft.tiers ?? [], saleNames);
+  // Lazada wants a photo on every SKU or on none.
+  const anyImage = variantImageUrls.some(Boolean);
+  const skuImages = draft.variants.map((_, i) => (anyImage ? variantImageUrls[i] || imageUrls[0] : null));
   const attrs = {
     name: cleanText(draft.title, 255),
     description: htmlParagraphs(draft.description) || cleanText(draft.title, 255),
@@ -324,9 +370,9 @@ export function lazadaPayload(draft, imageUrls, variantImageUrls) {
           if (draft.attributes?.[k]) sku[k] = draft.attributes[k];
         }
         if (tiers.length) {
-          sku.saleProp = Object.fromEntries(tiers.map((t, ti) => [t.name, v.options[ti]]));
+          sku.saleProp = Object.fromEntries(tiers.map((t, ti) => [t.name, t.map.get(v.options[ti]) ?? lazadaOption(v.options[ti])]));
         }
-        if (variantImageUrls[i]) sku.Images = { Image: [variantImageUrls[i]] };
+        if (skuImages[i]) sku.Images = { Image: [skuImages[i]] };
         return sku;
       }),
     },
@@ -335,7 +381,7 @@ export function lazadaPayload(draft, imageUrls, variantImageUrls) {
     product.variation = Object.fromEntries(
       tiers.map((t, ti) => [
         `Variation${ti + 1}`,
-        { name: t.name, hasImage: ti === 0 && variantImageUrls.some(Boolean), customize: true, options: { option: t.options } },
+        { name: t.name, hasImage: ti === 0 && anyImage, customize: true, options: { option: t.options } },
       ])
     );
   }
@@ -363,7 +409,8 @@ async function lazadaUpload(store, draft) {
     }
     variantImageUrls.push(url);
   }
-  const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls));
+  const saleNames = (draft.tiers ?? []).length ? await lazadaSaleNames(host, token, String(draft.categoryId)) : [];
+  const payload = JSON.stringify(lazadaPayload(draft, imageUrls, variantImageUrls, saleNames));
   const body = await lazadaPost(host, '/product/create', token, { payload }, Date.now() + 40_000);
   return {
     platform: 'lazada',
