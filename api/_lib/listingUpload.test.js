@@ -93,8 +93,9 @@ test('lazada: cleans long options and keeps the product variation name', () => {
   const p = lazadaPayload(d, ['https://laz/a.jpg'], [null, null], [], { skuDefaults: { color_family: 'MULTICOLOR' } }).Request.Product
   assert.equal(p.variation.Variation1.name, 'Type')
   assert.equal(p.variation.Variation1.options.option[0], '3 color (value set)')
-  assert.deepEqual(p.Skus.Sku[0].saleProp, { Type: '3 color (value set)' })
-  assert.equal(p.Skus.Sku[0].color_family, 'MULTICOLOR')
+  assert.deepEqual(p.Skus.Sku[0].saleProp, { Type: '3 color (value set)', color_family: 'MULTICOLOR' })
+  assert.equal(p.Skus.Sku[0].color_family, undefined)
+  assert.deepEqual(p.variation.Variation2, { name: 'color_family', hasImage: false, customize: false, options: { option: ['MULTICOLOR'] } })
   assert.equal(p.Skus.Sku[0].Images, undefined)
 })
 

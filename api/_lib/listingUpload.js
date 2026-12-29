@@ -400,24 +400,22 @@ export function lazadaPayload(draft, imageUrls, variantImageUrls, saleNames = []
         }
         // A variation attribute the category requires but the product doesn't
         // vary by (e.g. color_family) gets one allowed value on every SKU.
-        for (const [k, v] of Object.entries(skuDefaults)) {
-          if (sku[k] == null) sku[k] = v;
-        }
-        if (tiers.length) {
-          sku.saleProp = Object.fromEntries(tiers.map((t, ti) => [t.name, t.map.get(v.options[ti]) ?? lazadaOption(v.options[ti])]));
-        }
+        const sale = Object.fromEntries(tiers.map((t, ti) => [t.name, t.map.get(v.options[ti]) ?? lazadaOption(v.options[ti])]));
+        for (const [k, val] of Object.entries(skuDefaults)) sale[k] ??= val;
+        if (Object.keys(sale).length) sku.saleProp = sale;
         if (skuImages[i]) sku.Images = { Image: [skuImages[i]] };
         return sku;
       }),
     },
   };
-  if (tiers.length) {
-    product.variation = Object.fromEntries(
-      tiers.map((t, ti) => [
-        `Variation${ti + 1}`,
-        { name: t.name, hasImage: ti === 0 && anyImage, customize: true, options: { option: t.options } },
-      ])
-    );
+  const variations = [
+    ...tiers.map((t, ti) => ({ name: t.name, hasImage: ti === 0 && anyImage, customize: true, options: { option: t.options } })),
+    ...Object.entries(skuDefaults)
+      .filter(([k]) => !tiers.some((t) => t.name === k))
+      .map(([k, val]) => ({ name: k, hasImage: false, customize: false, options: { option: [val] } })),
+  ];
+  if (variations.length) {
+    product.variation = Object.fromEntries(variations.map((v, i) => [`Variation${i + 1}`, v]));
   }
   return { Request: { Product: product } };
 }
