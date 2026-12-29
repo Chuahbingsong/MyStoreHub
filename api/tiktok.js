@@ -39,7 +39,7 @@ import {
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
 import { loadCatalog } from './_lib/listingCatalog.js';
-import { prepareListing, uploadListing, categoryFields, checkListing } from './_lib/listingUpload.js';
+import { prepareListing, uploadListing, categoryFields, checkListing, lazadaSaleProps } from './_lib/listingUpload.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -1033,7 +1033,8 @@ async function handleListings(req, res) {
     // { op: 'category_fields', store_id: target, category_id } -> Lazada's required fields for it (reads only)
     if (op === 'category_fields') {
       const required = await categoryFields(store, req.body?.category_id);
-      return res.status(200).json({ success: true, required });
+      const saleProps = store.platform === 'lazada' ? await lazadaSaleProps(store, req.body?.category_id).catch(() => []) : [];
+      return res.status(200).json({ success: true, required, saleProps });
     }
     if (op) return res.status(400).json({ success: false, error: `Unknown op "${op}"` });
 

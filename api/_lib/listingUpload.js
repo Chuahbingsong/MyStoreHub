@@ -234,6 +234,25 @@ async function lazadaSaleNames(host, token, categoryId) {
   }
 }
 
+// The category's variation attributes and their allowed values, so the page
+// can show what Lazada accepts (read only).
+export async function lazadaSaleProps(targetStore, categoryId) {
+  if (targetStore.platform !== 'lazada' || !categoryId) return [];
+  const { host, token } = await lazadaContext(targetStore);
+  const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: String(categoryId), language_code: 'en_US' }, Date.now() + 20_000);
+  return (body.data ?? [])
+    .filter((a) => Number(a.is_sale_prop) === 1)
+    .map((a) => ({
+      name: a.name,
+      label: a.label,
+      mandatory: Number(a.is_mandatory) === 1,
+      inputType: a.input_type,
+      type: a.attribute_type,
+      options: (a.options ?? []).map((o) => o.name).slice(0, 60),
+      optionCount: (a.options ?? []).length,
+    }));
+}
+
 async function lazadaRequired(host, token, categoryId, deadline) {
   try {
     const body = await lazadaGetPatient(host, '/category/attributes/get', token, { primary_category_id: categoryId, language_code: 'en_US' }, deadline);
