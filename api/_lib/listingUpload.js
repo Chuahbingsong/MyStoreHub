@@ -177,9 +177,46 @@ const LAZADA_FILLED = new Set([
 ]);
 
 export async function categoryFields(targetStore, categoryId) {
-  if (targetStore.platform !== 'lazada' || !categoryId) return [];
+  if (!categoryId) return [];
+  if (targetStore.platform === 'tiktok') {
+    const { cipher, token } = await tiktokContext(targetStore);
+    return tiktokRequired(cipher, token, String(categoryId));
+  }
+  if (targetStore.platform !== 'lazada') return [];
   const { host, token } = await lazadaContext(targetStore);
   return lazadaRequired(host, token, String(categoryId), Date.now() + 20_000);
+}
+
+// TikTok's required product attributes for a V2 category, e.g. recommended
+// age or "Contains Dangerous Goods?". Sales attributes come from the variants.
+async function tiktokRequired(cipher, token, categoryId) {
+  try {
+    const data = await tiktokCall('GET', `/product/202309/categories/${categoryId}/attributes`, cipher, token, { category_version: 'v2' });
+    return (data.data?.attributes ?? [])
+      .filter((a) => a.type === 'PRODUCT_PROPERTY' && (a.is_requried || a.is_required))
+      .map((a) => ({
+        name: String(a.id),
+        label: a.name,
+        level: 'product',
+        options: (a.values ?? []).map((v) => v.name).filter(Boolean).slice(0, 200),
+        values: (a.values ?? []).slice(0, 200).map((v) => ({ id: String(v.id), name: v.name })),
+        custom: !!a.is_customizable,
+      }));
+  } catch (err) {
+    console.warn('[listing-upload] tiktok attributes failed', err.message);
+    return [];
+  }
+}
+
+export function tiktokProductAttributes(draft) {
+  const out = [];
+  for (const r of draft.required ?? []) {
+    const value = draft.attributes?.[r.name];
+    if (value === '' || value == null) continue;
+    const known = (r.values ?? []).find((v) => v.name === value);
+    out.push({ id: String(r.name), values: [known ? { id: known.id } : { name: String(value) }] });
+  }
+  return out;
 }
 
 async function lazadaRequired(host, token, categoryId, deadline) {
@@ -359,7 +396,7 @@ async function tiktokSuggest(store, title) {
     if (!id) return { category: null, required: [] };
     return {
       category: { id: String(id), name: leaf?.name ?? '', path: cats.map((c) => c.name).join(' > ') },
-      required: [],
+      required: await tiktokRequired(cipher, token, String(id)),
     };
   } catch (err) {
     console.warn('[listing-upload] tiktok category recommend failed', err.message);
@@ -415,6 +452,7 @@ export function tiktokBody(draft, imageUris, warehouseId) {
       height: String(Math.round(draft.heightCm)),
       unit: 'CENTIMETER',
     },
+    product_attributes: tiktokProductAttributes(draft),
     skus: draft.variants.map((v, i) => ({
       seller_sku: v.sku || `${draft.itemId}-${i + 1}`,
       sales_attributes: tiers.map((t, ti) => ({ name: t.name, value_name: v.options[ti] })),

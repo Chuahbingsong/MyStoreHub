@@ -1,6 +1,7 @@
 import { useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import { toast } from 'sonner'
+import { prefillAttributes } from '@/lib/listingPrefill'
 import { ArrowLeft, CheckCircle2, Loader2, Package, Upload } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { supabase } from '@/lib/supabase'
@@ -16,6 +17,23 @@ import { similarity } from '@/lib/listingCompare'
 // saved as drafts; Lazada has no draft, so its uploads go to Lazada's review.
 
 const PICKS_KEY = 'mystorehub-listing-picks'
+const ERRORS_KEY = 'mystorehub-listing-errors'
+
+// Last upload error per product, so it still shows after the page reloads.
+function savedErrors(targetId) {
+  try {
+    return JSON.parse(localStorage.getItem(`${ERRORS_KEY}:${targetId}`) || '{}')
+  } catch {
+    return {}
+  }
+}
+function saveError(targetId, id, message) {
+  const all = savedErrors(targetId)
+  if (message) all[id] = message
+  else delete all[id]
+  localStorage.setItem(`${ERRORS_KEY}:${targetId}`, JSON.stringify(all))
+}
+
 
 async function post(body) {
   const {
@@ -320,8 +338,14 @@ export default function ListingUpload() {
           const id = ids[next++]
           try {
             const { draft } = await post({ op: 'prepare', store_id: targetId, master_store_id: masterId, item_id: id })
-            const ready = { ...draft, categoryId: draft.category?.id ?? '', attributes: {}, skuAttributes: (draft.required ?? []).filter((r) => r.level === 'sku').map((r) => r.name) }
-            if (!cancelled) setItems((cur) => cur.map((x) => (x.id === id ? { id, draft: ready } : x)))
+            const ready = {
+              ...draft,
+              categoryId: draft.category?.id ?? '',
+              attributes: prefillAttributes(draft.required, draft.title),
+              skuAttributes: (draft.required ?? []).filter((r) => r.level === 'sku').map((r) => r.name),
+            }
+            const lastError = savedErrors(targetId)[id] ?? null
+            if (!cancelled) setItems((cur) => cur.map((x) => (x.id === id ? { id, draft: ready, error: lastError } : x)))
           } catch (err) {
             if (!cancelled) {
               setItems((cur) =>
@@ -376,14 +400,15 @@ export default function ListingUpload() {
 
   const loadFields = async (id, categoryId) => {
     updateDraft(id, { categoryId, customCategory: false })
-    if (platform !== 'lazada' || !categoryId) return
+    if ((platform !== 'lazada' && platform !== 'tiktok') || !categoryId) return
     updateDraft(id, { fieldsLoading: true })
     try {
       const { required } = await post({ op: 'category_fields', store_id: targetId, category_id: categoryId })
+      const title = items.find((x) => x.id === id)?.draft?.title
       updateDraft(id, {
         fieldsLoading: false,
         required,
-        attributes: {},
+        attributes: prefillAttributes(required, title),
         skuAttributes: required.filter((r) => r.level === 'sku').map((r) => r.name),
       })
     } catch (err) {
@@ -411,12 +436,14 @@ export default function ListingUpload() {
     update(id, { uploading: true, error: null })
     try {
       const { result } = await post({ op: 'upload', store_id: targetId, draft: { ...item.draft, ...settings } })
-      update(id, { uploading: false, result })
+      update(id, { uploading: false, result, error: null })
       dropPick(targetId, id)
+      saveError(targetId, id, null)
       toast.success(t(result.draft ? 'listingUpload.toastDraft' : 'listingUpload.toastLive', { title: item.draft.title.slice(0, 40) }))
     } catch (err) {
       const message = describeRequestError(t, err, t('listingUpload.uploadError'))
       update(id, { uploading: false, error: message })
+      saveError(targetId, id, message)
       toast.error(t('listingUpload.toastFailed', { title: item.draft.title.slice(0, 40) }))
     }
   }
