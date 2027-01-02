@@ -34,7 +34,7 @@ function clean(s) {
 
 /* --------------------------------- Shopee --------------------------------- */
 
-async function shopeeItemIds(store, deadline) {
+async function shopeeItemIds(store, deadline, status = 'NORMAL') {
   const ids = [];
   let offset = 0;
   let more = true;
@@ -42,7 +42,7 @@ async function shopeeItemIds(store, deadline) {
     const data = await shopeeGet(store, '/api/v2/product/get_item_list', {
       offset,
       page_size: 100,
-      item_status: 'NORMAL',
+      item_status: status,
     });
     const items = data.response?.item ?? [];
     ids.push(...items.map((i) => i.item_id));
@@ -84,9 +84,15 @@ export function shopeeModels(modelResponse, item) {
   });
 }
 
-async function shopeeCatalog(store, deadline) {
+async function shopeeCatalog(store, deadline, { withUnlisted = false } = {}) {
   const fresh = await ensureFreshToken(store);
-  const { ids, more } = await shopeeItemIds(fresh, deadline);
+  let { ids, more } = await shopeeItemIds(fresh, deadline);
+  // The Products page also shows hidden (unlisted) products; Listing check doesn't.
+  if (withUnlisted) {
+    const hidden = await shopeeItemIds(fresh, deadline, 'UNLIST');
+    ids = [...ids, ...hidden.ids];
+    more = more || hidden.more;
+  }
 
   const base = [];
   for (let i = 0; i < ids.length && Date.now() < deadline; i += 50) {
@@ -110,6 +116,7 @@ async function shopeeCatalog(store, deadline) {
     }
     return {
       id: String(item.item_id),
+      categoryId: item.category_id != null ? String(item.category_id) : null,
       title: item.item_name ?? '',
       sku: clean(item.item_sku),
       status: item.item_status ?? null,
@@ -326,7 +333,7 @@ async function tiktokCatalog(store, deadline) {
 
 const LOADERS = { shopee: shopeeCatalog, lazada: lazadaCatalog, tiktok: tiktokCatalog };
 
-export async function loadCatalog(store) {
+export async function loadCatalog(store, opts = {}) {
   if (store.platform === 'tiktok' && store.ingest_source === 'bigseller') {
     const err = new Error('This TikTok store is read through BigSeller, so its products can\'t be read here.');
     err.badInput = true;
@@ -339,7 +346,7 @@ export async function loadCatalog(store) {
     throw err;
   }
   const t0 = Date.now();
-  const result = await loader(store, t0 + TIME_BUDGET_MS);
+  const result = await loader(store, t0 + TIME_BUDGET_MS, opts);
   console.log(
     `[listing-check] ${store.platform} ${store.id}: ${result.products.length} products in ${Date.now() - t0}ms, partial=${result.partial}`
   );

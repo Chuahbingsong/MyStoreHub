@@ -1,580 +1,227 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
-import { toast } from 'sonner'
-import { Loader2, Package, RefreshCw, Search, X } from 'lucide-react'
+import { useEffect, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
+import { useQuery } from '@tanstack/react-query'
+import { Loader2, Package, Plus, RefreshCw, Search, X } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Separator } from '@/components/ui/separator'
 import { Skeleton } from '@/components/ui/skeleton'
-import {
-  Sheet,
-  SheetContent,
-  SheetFooter,
-  SheetHeader,
-  SheetTitle,
-} from '@/components/ui/sheet'
-import { supabase } from '@/lib/supabase'
-import { selectAllPaged } from '@/lib/supabaseSelect'
 import { cn } from '@/lib/utils'
-import { apiUrl, describeRequestError } from '@/lib/apiBase'
+import { describeRequestError } from '@/lib/apiBase'
 import { useTranslation } from '@/lib/i18n/I18nContext'
+import {
+  PLATFORM_BADGE,
+  PLATFORM_NAME,
+  isListed,
+  isReadOnlyStore,
+  loadProductStores,
+  productSummary,
+  productsPost,
+} from '@/lib/productsApi'
 
-const PLATFORM_META = {
-  Shopee: {
-    badge: 'bg-orange-500/15 text-orange-600',
-    chipActive: 'bg-orange-500/15 text-orange-600',
-    tint: 'bg-orange-500/10',
-  },
-  Lazada: {
-    badge: 'bg-blue-500/15 text-blue-600',
-    chipActive: 'bg-blue-500/15 text-blue-600',
-    tint: 'bg-blue-500/10',
-  },
-  TikTok: {
-    badge: 'bg-gray-500/15 text-gray-600',
-    chipActive: 'bg-gray-500/15 text-gray-600',
-    tint: 'bg-gray-400/15',
-  },
-  Shopify: {
-    badge: 'bg-green-500/15 text-green-600',
-    chipActive: 'bg-green-500/15 text-green-600',
-    tint: 'bg-green-500/10',
-  },
+// Products: one store's products, read LIVE from the shop (Shopee, Lazada or
+// TikTok), so what shows here is what buyers see. Tap a product to see and
+// edit it, or to copy it to other stores; "Add" makes a new one.
+
+const STORE_KEY = 'mystorehub-products-store'
+const FILTERS = ['all', 'listed', 'hidden', 'outOfStock', 'lowStock']
+const LOW_STOCK = 10
+
+function money(n) {
+  return n == null ? '–' : `RM${n.toFixed(2)}`
 }
 
-// Filter and status identifiers are STABLE KEYS, never display labels. The
-// previous version stored the English label in state and compared against it
-// (`statusFilter === 'Low Stock'`, `product.status !== 'Active'`) — the same
-// defect Dashboard's STATUS_CLASS had: the first translated label empties the
-// filter and drops every badge to default styling. Labels are resolved at
-// render time through t() and never round-trip back into a comparison.
-const ALL_FILTER = 'all'
-
-// Brand names double as their own filter keys: they are also the values in
-// `product.platform`, and a brand name reads the same in en and zh-CN. Only
-// ALL_FILTER is chrome, so it is the only entry that gets translated.
-const PLATFORM_FILTERS = [ALL_FILTER, 'Shopee', 'Lazada', 'TikTok', 'Shopify']
-
-const STATUS_FILTERS = [ALL_FILTER, 'active', 'lowStock', 'outOfStock']
-
-const STATUS_BADGE = {
-  active: 'bg-green-500/15 text-green-600',
-  unlisted: 'bg-gray-500/15 text-gray-600',
-  banned: 'bg-red-500/15 text-red-600',
-  deleted: 'bg-red-500/15 text-red-600',
-}
-
-// Styling for a status Shopee returned that this app has no key for — the
-// badge still renders (showing the raw string) rather than vanishing.
-const DEFAULT_STATUS_BADGE = 'bg-gray-500/15 text-gray-600'
-
-const LOW_STOCK_THRESHOLD = 10
-
-const PLATFORM_LABELS = {
-  shopee: 'Shopee',
-  lazada: 'Lazada',
-  tiktok: 'TikTok',
-  shopify: 'Shopify',
-}
-
-// Shopee's raw product status -> stable key, mirroring Dashboard's
-// SHOPEE_STATUS_KEY. An unrecognised status now yields statusKey `null` and
-// falls back to showing Shopee's raw string, instead of being silently
-// relabelled "Active" the way `?? row.status ?? 'Active'` used to do.
-const SHOPEE_PRODUCT_STATUS_MAP = {
-  NORMAL: 'active',
-  UNLIST: 'unlisted',
-  BANNED: 'banned',
-  DELETED: 'deleted',
-}
-
-function mapSupabaseProduct(row) {
-  const platform = PLATFORM_LABELS[row.platform] ?? row.platform ?? 'Shopee'
-  const statusKey = SHOPEE_PRODUCT_STATUS_MAP[row.status] ?? null
-
-  return {
-    id: row.id,
-    platform,
-    // The product title is Shopee DATA and passes through untouched. Only the
-    // placeholder for a missing one belongs to this app, so it stays null here
-    // and is resolved at render time where t() is available.
-    title: row.title || null,
-    sku: row.sku || '-',
-    price: Number(row.price) || 0,
-    stock: Number.isFinite(Number(row.stock)) ? Number(row.stock) : 0,
-    imageUrl: row.image_url || null,
-    statusKey,
-    rawStatus: row.status ?? null,
-  }
-}
-
-function stockClass(stock) {
-  if (stock <= 0) return 'text-red-600'
-  if (stock <= LOW_STOCK_THRESHOLD) return 'text-yellow-700'
-  return 'text-[#374151]'
-}
-
-function ProductThumb({ product, className, alt }) {
-  const meta = PLATFORM_META[product.platform] ?? PLATFORM_META.Shopee
-  if (product.imageUrl) {
-    return (
-      <img
-        src={product.imageUrl}
-        alt={alt}
-        className={cn('shrink-0 rounded-lg object-cover', className)}
-      />
-    )
-  }
-  return (
-    <div
-      className={cn(
-        'flex shrink-0 items-center justify-center rounded-lg',
-        meta.tint,
-        className
-      )}
-    >
-      <Package className="h-5 w-5 text-gray-400" />
-    </div>
-  )
-}
-
-function ProductCard({ product, onClick }) {
+function ProductRow({ product, onClick }) {
   const { t } = useTranslation()
-  const meta = PLATFORM_META[product.platform] ?? PLATFORM_META.Shopee
-  const title = product.title ?? t('products.untitled')
-  const statusLabel = product.statusKey
-    ? t(`products.status.${product.statusKey}`)
-    : product.rawStatus
-
+  const s = productSummary(product)
+  const listed = isListed(product.status)
   return (
-    <div
-      onClick={() => onClick(product)}
-      className="flex cursor-pointer gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 shadow-sm transition-transform active:scale-[0.98]"
+    <button
+      type="button"
+      onClick={onClick}
+      className="flex w-full gap-3 rounded-xl border border-[#ECECEC] bg-white p-3 text-left shadow-sm active:scale-[0.99]"
     >
-      <ProductThumb product={product} className="h-16 w-16" alt={title} />
-
+      {product.image ? (
+        <img src={product.image} alt="" loading="lazy" className="h-16 w-16 shrink-0 rounded-lg object-cover" />
+      ) : (
+        <span className="flex h-16 w-16 shrink-0 items-center justify-center rounded-lg bg-[#F3F4F6]">
+          <Package className="h-5 w-5 text-gray-400" />
+        </span>
+      )}
       <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-2 text-xs">
-          <span className={cn('rounded-full px-2 py-0.5 font-medium', meta.badge)}>
-            {product.platform}
+        <p className="line-clamp-2 text-sm font-medium text-[#1F2937]">{product.title || t('productsHub.untitled')}</p>
+        <div className="mt-1 flex flex-wrap items-center gap-1.5 text-[11px]">
+          <span
+            className={cn(
+              'rounded-full px-2 py-0.5 font-medium',
+              listed ? 'bg-emerald-100 text-emerald-700' : 'bg-gray-100 text-gray-600'
+            )}
+          >
+            {listed ? t('productsHub.listed') : product.status || t('productsHub.hidden')}
           </span>
-          {statusLabel && (
-            <span
-              className={cn(
-                'rounded-full px-2 py-0.5 font-medium',
-                STATUS_BADGE[product.statusKey] ?? DEFAULT_STATUS_BADGE
-              )}
-            >
-              {statusLabel}
-            </span>
-          )}
+          {s.variants > 1 && <span className="text-[#6B7280]">{t('productsHub.variantCount', { count: s.variants })}</span>}
         </div>
-
-        <p className="mt-2 truncate text-sm font-medium text-[#1F2937]">{title}</p>
-        <p className="truncate font-mono text-xs text-gray-500">{product.sku}</p>
-
-        <div className="mt-2 flex items-center justify-between">
-          <span className="text-sm font-semibold text-[#1F2937]">
-            RM {product.price.toFixed(2)}
+        <div className="mt-1 flex items-center justify-between text-xs">
+          <span className="font-semibold text-[#1F2937]">
+            {s.min != null && s.max != null && s.max > s.min ? `${money(s.min)} – ${money(s.max)}` : money(s.min)}
           </span>
-          <span className={cn('text-xs font-medium', stockClass(product.stock))}>
-            {product.stock <= 0
-              ? t('products.card.outOfStock')
-              : t('products.card.inStock', { count: product.stock })}
+          <span className={cn('font-medium', s.stock <= 0 ? 'text-red-600' : s.stock <= LOW_STOCK ? 'text-amber-700' : 'text-[#374151]')}>
+            {s.stock <= 0 ? t('productsHub.outOfStock') : t('productsHub.inStock', { count: s.stock })}
           </span>
         </div>
       </div>
-    </div>
+    </button>
   )
 }
 
 export default function Products() {
   const { t } = useTranslation()
-  const [platformFilter, setPlatformFilter] = useState(ALL_FILTER)
-  const [statusFilter, setStatusFilter] = useState(ALL_FILTER)
+  const navigate = useNavigate()
+  const [stores, setStores] = useState([])
+  const [storesError, setStoresError] = useState(null)
+  const [storeId, setStoreId] = useState(() => localStorage.getItem(STORE_KEY) || '')
+  const [filter, setFilter] = useState('all')
   const [search, setSearch] = useState('')
-  const [products, setProducts] = useState([])
-  const [loading, setLoading] = useState(true)
-  const [syncing, setSyncing] = useState(false)
-  const [selectedProduct, setSelectedProduct] = useState(null)
-  const [editForm, setEditForm] = useState({ title: '', price: '', stock: '' })
-  const [saving, setSaving] = useState(false)
 
-  const fetchProducts = useCallback(async () => {
-    setLoading(true)
-    // Paged: this page filters and searches client-side over the full list, so
-    // a silent stop at PostgREST's 1000-row cap would make products past it
-    // unfindable rather than merely unlisted.
-    const { data, error } = await selectAllPaged('products.list', (from, to) =>
-      supabase.from('products').select('*').order('title', { ascending: true }).range(from, to)
-    )
-
-    if (!error && data) {
-      setProducts(data.map(mapSupabaseProduct))
-    } else {
-      setProducts([])
-    }
-    setLoading(false)
+  useEffect(() => {
+    loadProductStores()
+      .then((list) => {
+        setStores(list)
+        setStoreId((cur) => (list.some((s) => s.id === cur) ? cur : (list.find((s) => !isReadOnlyStore(s)) ?? list[0])?.id ?? ''))
+      })
+      .catch((err) => setStoresError(err.message))
   }, [])
 
   useEffect(() => {
-    // eslint-disable-next-line react-hooks/set-state-in-effect
-    fetchProducts()
-  }, [fetchProducts])
+    if (storeId) localStorage.setItem(STORE_KEY, storeId)
+  }, [storeId])
 
-  async function handleSync() {
-    setSyncing(true)
-    try {
-      const {
-        data: { session },
-      } = await supabase.auth.getSession()
+  const store = stores.find((s) => s.id === storeId)
+  const readOnly = isReadOnlyStore(store)
 
-      if (!session) {
-        toast.error(t('products.sync.loginRequired'))
-        return
-      }
-
-      const res = await fetch(apiUrl('/api/shopee/sync?type=products'), {
-        method: 'POST',
-        headers: {
-          Authorization: `Bearer ${session.access_token}`,
-          'Content-Type': 'application/json',
-        },
-        body: JSON.stringify({}),
-      })
-      const data = await res.json()
-
-      if (!res.ok || !data.success) {
-        // data.error is a server message and is shown verbatim — it is not
-        // ours to translate; the fallback below is.
-        toast.error(data.error || t('products.sync.error'))
-        return
-      }
-
-      toast.success(t('products.sync.success', { count: data.synced }))
-      await fetchProducts()
-    } catch (err) {
-      console.error('[products] sync failed', err)
-      toast.error(describeRequestError(t, err, t('products.sync.error')))
-    } finally {
-      setSyncing(false)
-    }
-  }
-
-  const platformCounts = useMemo(() => {
-    const counts = { [ALL_FILTER]: 0, Shopee: 0, Lazada: 0, TikTok: 0, Shopify: 0 }
-    products.forEach((product) => {
-      counts[ALL_FILTER] += 1
-      counts[product.platform] = (counts[product.platform] ?? 0) + 1
-    })
-    return counts
-  }, [products])
-
-  const filteredProducts = products.filter((product) => {
-    if (platformFilter !== ALL_FILTER && product.platform !== platformFilter) return false
-
-    if (statusFilter === 'active' && product.statusKey !== 'active') return false
-    if (statusFilter === 'lowStock' && !(product.stock > 0 && product.stock <= LOW_STOCK_THRESHOLD))
-      return false
-    if (statusFilter === 'outOfStock' && product.stock > 0) return false
-
-    // Searches the product's own title/SKU — Shopee DATA, matched as-is. A
-    // product with no title has nothing to match, hence the `?? ''`.
-    const q = search.trim().toLowerCase()
-    if (
-      q &&
-      !(product.title ?? '').toLowerCase().includes(q) &&
-      !product.sku.toLowerCase().includes(q)
-    ) {
-      return false
-    }
-    return true
+  const query = useQuery({
+    queryKey: ['store-products', storeId],
+    queryFn: () => productsPost({ store_id: storeId, with_unlisted: true }),
+    enabled: Boolean(storeId) && !readOnly,
+    staleTime: 5 * 60_000,
+    gcTime: 60 * 60_000,
+    retry: false,
   })
 
-  function handleCardClick(product) {
-    setSelectedProduct(product)
-    setEditForm({
-      // Empty rather than the "Untitled product" placeholder: the placeholder
-      // is display chrome, and pre-filling it would let a seller save a
-      // translated placeholder as the real Shopee title.
-      title: product.title ?? '',
-      price: String(product.price),
-      stock: String(product.stock),
-    })
-  }
-
-  async function handleSave() {
-    if (!selectedProduct) return
-
-    const nextTitle = editForm.title.trim()
-    const nextPrice = Number(editForm.price)
-    const nextStock = Number(editForm.stock)
-
-    if (!nextTitle) {
-      toast.error(t('products.edit.titleRequired'))
-      return
-    }
-    if (!Number.isFinite(nextPrice) || nextPrice < 0) {
-      toast.error(t('products.edit.priceInvalid'))
-      return
-    }
-    if (!Number.isInteger(nextStock) || nextStock < 0) {
-      toast.error(t('products.edit.stockInvalid'))
-      return
-    }
-
-    setSaving(true)
-    try {
-      const { error } = await supabase
-        .from('products')
-        .update({ title: nextTitle, price: nextPrice, stock: nextStock })
-        .eq('id', selectedProduct.id)
-
-      if (error) {
-        toast.error(t('products.edit.saveError'))
-        return
-      }
-
-      setProducts((prev) =>
-        prev.map((p) =>
-          p.id === selectedProduct.id
-            ? { ...p, title: nextTitle, price: nextPrice, stock: nextStock }
-            : p
-        )
-      )
-      toast.success(t('products.edit.saved'))
-      setSelectedProduct(null)
-    } catch {
-      toast.error(t('products.edit.saveError'))
-    } finally {
-      setSaving(false)
-    }
-  }
+  const products = query.data?.products ?? []
+  const q = search.trim().toLowerCase()
+  const shown = products.filter((p) => {
+    const s = productSummary(p)
+    if (filter === 'listed' && !isListed(p.status)) return false
+    if (filter === 'hidden' && isListed(p.status)) return false
+    if (filter === 'outOfStock' && s.stock > 0) return false
+    if (filter === 'lowStock' && !(s.stock > 0 && s.stock <= LOW_STOCK)) return false
+    if (!q) return true
+    if ((p.title ?? '').toLowerCase().includes(q)) return true
+    if (String(p.id).includes(q)) return true
+    return (p.variants ?? []).some((v) => (v.sku ?? '').toLowerCase().includes(q))
+  })
 
   return (
     <div className="pb-24">
-      <div className="sticky top-0 z-10 bg-[#FAF9F6] px-4 pt-4">
-        <div className="flex items-center justify-between pb-2">
-          <h1 className="text-xl font-bold text-[#1F2937]">{t('products.title')}</h1>
-          <Button
-            size="sm"
-            variant="outline"
-            onClick={handleSync}
-            disabled={syncing}
-            className="border-[#E5E7EB] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]"
-          >
-            {syncing ? (
-              <Loader2 className="h-4 w-4 animate-spin" />
-            ) : (
-              <RefreshCw className="h-4 w-4" />
-            )}
-            {t('products.sync.button')}
-          </Button>
+      <div className="sticky top-0 z-10 bg-[#FAF9F6] px-4 pt-4 pb-1">
+        <div className="flex items-center justify-between gap-2">
+          <h1 className="text-xl font-bold text-[#1F2937]">{t('productsHub.title')}</h1>
+          <div className="flex gap-2">
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => query.refetch()}
+              disabled={!storeId || query.isFetching || readOnly}
+              aria-label={t('productsHub.refresh')}
+            >
+              {query.isFetching ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+            </Button>
+            <Button size="sm" className="gap-1 bg-[#2563EB] text-white hover:bg-[#2563EB]/90" onClick={() => navigate('/products/new')}>
+              <Plus className="h-4 w-4" /> {t('productsHub.add')}
+            </Button>
+          </div>
         </div>
-      </div>
 
-      <div className="flex gap-2 overflow-x-auto px-4 py-2">
-        {PLATFORM_FILTERS.map((platform) => {
-          const active = platformFilter === platform
-          const isAll = platform === ALL_FILTER
-          const activeClass = isAll
-            ? 'bg-[#2563EB] text-white'
-            : PLATFORM_META[platform].chipActive
-          // Only the "All" chip is chrome; the rest are brand names.
-          const label = isAll ? t('products.filters.all') : platform
-          return (
+        <div className="mt-3 flex gap-2 overflow-x-auto pb-1">
+          {stores.map((s) => (
             <button
-              key={platform}
-              onClick={() => setPlatformFilter(platform)}
+              key={s.id}
+              type="button"
+              onClick={() => setStoreId(s.id)}
               className={cn(
-                'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
-                active ? activeClass : 'bg-[#F3F4F6] text-[#6B7280]'
+                'shrink-0 rounded-full border px-3 py-1 text-xs font-medium',
+                s.id === storeId ? 'border-[#2563EB] bg-[#2563EB]/10 text-[#1D4ED8]' : 'border-[#E5E7EB] bg-white text-[#6B7280]'
               )}
             >
-              {label} ({platformCounts[platform] ?? 0})
+              <span className={cn('mr-1 rounded px-1 text-[10px]', PLATFORM_BADGE[s.platform])}>{PLATFORM_NAME[s.platform]}</span>
+              {s.shop_name}
             </button>
-          )
-        })}
-      </div>
+          ))}
+        </div>
 
-      <div className="flex gap-2 overflow-x-auto px-4 pb-1">
-        {STATUS_FILTERS.map((status) => {
-          const active = statusFilter === status
-          return (
+        <div className="mt-1 flex gap-2 overflow-x-auto pb-1">
+          {FILTERS.map((f) => (
             <button
-              key={status}
-              onClick={() => setStatusFilter(status)}
+              key={f}
+              type="button"
+              onClick={() => setFilter(f)}
               className={cn(
-                'shrink-0 rounded-full px-3 py-1 text-xs font-medium transition-colors',
-                active ? 'bg-gray-200 text-[#1F2937]' : 'bg-[#F3F4F6] text-[#6B7280]'
+                'shrink-0 rounded-full px-3 py-1 text-xs font-medium',
+                filter === f ? 'bg-gray-200 text-[#1F2937]' : 'bg-[#F3F4F6] text-[#6B7280]'
               )}
             >
-              {t(`products.statusFilters.${status}`)}
+              {t(`productsHub.filters.${f}`)}
             </button>
-          )
-        })}
-      </div>
+          ))}
+        </div>
 
-      <div className="px-4 py-2">
-        <div className="relative">
+        <div className="relative mt-1">
           <Search className="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-gray-400" />
           <Input
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={t('products.searchPlaceholder')}
-            className="h-10 !bg-white rounded-xl border-[#E5E7EB] pl-9 pr-9 text-[#1F2937] placeholder:text-gray-400"
+            placeholder={t('productsHub.searchPlaceholder')}
+            className="h-10 rounded-xl border-[#E5E7EB] !bg-white pr-9 pl-9"
           />
           {search && (
-            <button
-              onClick={() => setSearch('')}
-              aria-label={t('products.clearSearch')}
-              className="absolute top-1/2 right-3 -translate-y-1/2 text-gray-400 hover:text-gray-600"
-            >
+            <button type="button" onClick={() => setSearch('')} className="absolute top-1/2 right-3 -translate-y-1/2 text-gray-400" aria-label={t('productsHub.clearSearch')}>
               <X className="h-4 w-4" />
             </button>
           )}
         </div>
       </div>
 
-      <div className="flex flex-col gap-3 px-4">
-        {loading ? (
+      <div className="flex flex-col gap-2 px-4 pt-2">
+        {storesError && <p className="rounded-lg bg-red-50 p-3 text-xs text-red-700">{storesError}</p>}
+        {readOnly && <p className="rounded-lg bg-amber-50 p-3 text-xs text-amber-800">{t('productsHub.readOnlyStore')}</p>}
+        {query.data && (
+          <p className="text-[11px] text-[#6B7280]">
+            {t('productsHub.countLine', { shown: shown.length, total: products.length })}
+            {query.data.partial ? ` · ${t('productsHub.partial')}` : ''}
+          </p>
+        )}
+        {query.isError && (
+          <p className="rounded-lg bg-red-50 p-3 text-xs text-red-700">
+            {query.error?.loginRequired ? t('listingCheck.loginRequired') : describeRequestError(t, query.error, t('productsHub.loadError'))}
+          </p>
+        )}
+        {query.isLoading &&
           Array.from({ length: 5 }).map((_, i) => (
-            <div key={i} className="flex gap-3 rounded-xl border border-[#ECECEC] bg-white p-4 shadow-sm">
-              <Skeleton className="h-16 w-16 shrink-0 rounded-lg bg-gray-200" />
-              <div className="flex-1">
-                <Skeleton className="h-4 w-20 bg-gray-200" />
-                <Skeleton className="mt-3 h-4 w-40 bg-gray-200" />
-                <Skeleton className="mt-2 h-3 w-24 bg-gray-200" />
-                <Skeleton className="mt-3 h-4 w-full bg-gray-200" />
+            <div key={i} className="flex gap-3 rounded-xl border border-[#ECECEC] bg-white p-3">
+              <Skeleton className="h-16 w-16 rounded-lg bg-gray-200" />
+              <div className="flex-1 space-y-2">
+                <Skeleton className="h-4 w-3/4 bg-gray-200" />
+                <Skeleton className="h-3 w-1/3 bg-gray-200" />
+                <Skeleton className="h-3 w-full bg-gray-200" />
               </div>
             </div>
-          ))
-        ) : products.length === 0 ? (
-          <div className="flex flex-col items-center gap-2 py-16 text-center">
-            <Package className="h-10 w-10 text-gray-300" />
-            <p className="text-sm text-gray-500">{t('products.empty')}</p>
-          </div>
-        ) : filteredProducts.length === 0 ? (
-          <p className="py-10 text-center text-sm text-gray-500">{t('products.noMatches')}</p>
-        ) : (
-          filteredProducts.map((product) => (
-            <ProductCard key={product.id} product={product} onClick={handleCardClick} />
-          ))
-        )}
+          ))}
+        {query.isLoading && <p className="text-center text-[11px] text-[#6B7280]">{t('productsHub.loadingLive')}</p>}
+        {query.data && shown.length === 0 && <p className="py-10 text-center text-sm text-[#6B7280]">{t('productsHub.noMatches')}</p>}
+        {shown.map((p) => (
+          <ProductRow key={p.id} product={p} onClick={() => navigate(`/products/${storeId}/${p.id}`)} />
+        ))}
       </div>
-
-      <Sheet
-        open={!!selectedProduct}
-        onOpenChange={(open) => !open && setSelectedProduct(null)}
-      >
-        <SheetContent
-          side="bottom"
-          className="w-full gap-0 rounded-t-2xl border-[#ECECEC] bg-white p-0"
-        >
-          {selectedProduct && (
-            <>
-              <SheetHeader className="border-b border-[#ECECEC] px-4 py-4">
-                <SheetTitle className="flex items-center gap-2 text-base text-[#1F2937]">
-                  <span
-                    className={cn(
-                      'rounded-full px-2 py-0.5 text-xs font-medium',
-                      (PLATFORM_META[selectedProduct.platform] ?? PLATFORM_META.Shopee).badge
-                    )}
-                  >
-                    {selectedProduct.platform}
-                  </span>
-                  {t('products.edit.title')}
-                </SheetTitle>
-              </SheetHeader>
-
-              <div className="px-4 py-4">
-                <div className="flex items-center gap-3">
-                  <ProductThumb
-                    product={selectedProduct}
-                    className="h-16 w-16"
-                    alt={selectedProduct.title ?? t('products.untitled')}
-                  />
-                  <div className="min-w-0">
-                    <p className="truncate font-mono text-xs text-gray-500">
-                      {selectedProduct.sku}
-                    </p>
-                    {(selectedProduct.statusKey ?? selectedProduct.rawStatus) && (
-                      <span
-                        className={cn(
-                          'mt-1 inline-block rounded-full px-2 py-0.5 text-xs font-medium',
-                          STATUS_BADGE[selectedProduct.statusKey] ?? DEFAULT_STATUS_BADGE
-                        )}
-                      >
-                        {selectedProduct.statusKey
-                          ? t(`products.status.${selectedProduct.statusKey}`)
-                          : selectedProduct.rawStatus}
-                      </span>
-                    )}
-                  </div>
-                </div>
-
-                <Separator className="my-4 bg-[#ECECEC]" />
-
-                <label className="text-xs font-medium text-[#6B7280]">
-                  {t('products.edit.titleField')}
-                </label>
-                <Input
-                  value={editForm.title}
-                  onChange={(e) => setEditForm((f) => ({ ...f, title: e.target.value }))}
-                  className="mt-1 !bg-white border-[#E5E7EB] text-[#1F2937]"
-                />
-
-                <div className="mt-3 flex gap-3">
-                  <div className="flex-1">
-                    <label className="text-xs font-medium text-[#6B7280]">
-                      {t('products.edit.priceField')}
-                    </label>
-                    <Input
-                      type="number"
-                      inputMode="decimal"
-                      value={editForm.price}
-                      onChange={(e) => setEditForm((f) => ({ ...f, price: e.target.value }))}
-                      className="mt-1 !bg-white border-[#E5E7EB] text-[#1F2937]"
-                    />
-                  </div>
-                  <div className="flex-1">
-                    <label className="text-xs font-medium text-[#6B7280]">
-                      {t('products.edit.stockField')}
-                    </label>
-                    <Input
-                      type="number"
-                      inputMode="numeric"
-                      value={editForm.stock}
-                      onChange={(e) => setEditForm((f) => ({ ...f, stock: e.target.value }))}
-                      className="mt-1 !bg-white border-[#E5E7EB] text-[#1F2937]"
-                    />
-                  </div>
-                </div>
-              </div>
-
-              <SheetFooter className="flex-row gap-2 border-t border-[#ECECEC] px-4 py-4">
-                <Button
-                  variant="outline"
-                  onClick={() => setSelectedProduct(null)}
-                  className="flex-1 border-[#E5E7EB] text-[#374151] hover:bg-[#F3F4F6] hover:text-[#1F2937]"
-                >
-                  {t('products.edit.cancel')}
-                </Button>
-                <Button
-                  onClick={handleSave}
-                  disabled={saving}
-                  className="flex-1 bg-[#2563EB] text-white hover:bg-[#2563EB]/90"
-                >
-                  {saving ? (
-                    <Loader2 className="h-4 w-4 animate-spin" />
-                  ) : (
-                    t('products.edit.save')
-                  )}
-                </Button>
-              </SheetFooter>
-            </>
-          )}
-        </SheetContent>
-      </Sheet>
     </div>
   )
 }

@@ -88,7 +88,7 @@ export function shopeeDraftFromItem(item, models) {
   };
 }
 
-async function shopeeDraft(masterStore, itemId) {
+export async function shopeeDraft(masterStore, itemId) {
   const fresh = await ensureFreshToken(masterStore);
   const base = await shopeeGet(fresh, '/api/v2/product/get_item_base_info', {
     item_id_list: itemId,
@@ -107,7 +107,7 @@ async function shopeeDraft(masterStore, itemId) {
 
 /* --------------------------------- Lazada --------------------------------- */
 
-async function lazadaContext(store) {
+export async function lazadaContext(store) {
   const { sellerId, country } = await loadLazadaShop(store);
   const host = COUNTRY_GATEWAYS[country];
   if (!host) throw new Error(`No Lazada API gateway known for country "${country}"`);
@@ -115,7 +115,7 @@ async function lazadaContext(store) {
   return { host, token };
 }
 
-async function lazadaPost(host, path, token, params, deadline = Date.now() + 20_000) {
+export async function lazadaPost(host, path, token, params, deadline = Date.now() + 20_000) {
   for (let attempt = 0; ; attempt++) {
     const signed = {
       app_key: LAZADA_APP_KEY,
@@ -149,7 +149,7 @@ async function lazadaPost(host, path, token, params, deadline = Date.now() + 20_
   }
 }
 
-async function lazadaSuggest(store, title) {
+export async function lazadaSuggest(store, title) {
   const { host, token } = await lazadaContext(store);
   const deadline = Date.now() + 20_000;
   let category = null;
@@ -281,7 +281,7 @@ async function lazadaRequired(host, token, categoryId, deadline) {
   }
 }
 
-async function lazadaImage(host, token, url) {
+export async function lazadaImage(host, token, url) {
   const payload = JSON.stringify({ Request: { Image: { Url: url } } });
   const body = await lazadaPost(host, '/image/migrate', token, { payload });
   return body.data?.image?.url;
@@ -290,7 +290,7 @@ async function lazadaImage(host, token, url) {
 // Sends photos one by one and keeps the ones the platform accepts. A photo it
 // refuses (e.g. smaller than its minimum size) is skipped, not fatal, unless
 // none are accepted.
-async function usablePhotos(sources, max, send) {
+export async function usablePhotos(sources, max, send) {
   const urls = [];
   let skipped = 0;
   let firstError = null;
@@ -313,11 +313,11 @@ async function usablePhotos(sources, max, send) {
   return { urls, skipped };
 }
 
-function cleanText(s, max) {
+export function cleanText(s, max) {
   return String(s ?? '').replace(/\s+/g, ' ').trim().slice(0, max);
 }
 
-function htmlParagraphs(text) {
+export function htmlParagraphs(text) {
   const esc = (s) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
   return String(text ?? '')
     .split(/\n+/)
@@ -327,13 +327,13 @@ function htmlParagraphs(text) {
     .join('');
 }
 
-function priceFor(v, draft) {
+export function priceFor(v, draft) {
   const pct = Number(draft.priceAdjustPct) || 0;
   const base = Number(v.price) || 0;
   return Math.max(0.01, Math.round(base * (1 + pct / 100) * 100) / 100);
 }
 
-function stockFor(v, draft) {
+export function stockFor(v, draft) {
   if (draft.stockMode === 'set') return Math.max(0, Math.floor(Number(draft.stockValue) || 0));
   return Math.max(0, Math.floor(Number(v.stock) || 0));
 }
@@ -458,13 +458,13 @@ async function lazadaUpload(store, draft) {
 
 /* --------------------------------- TikTok --------------------------------- */
 
-async function tiktokContext(store) {
+export async function tiktokContext(store) {
   const shop = await loadTikTokShop(store);
   const token = await getValidTikTokToken(shop.shop_id);
   return { cipher: shop.shop_cipher, token };
 }
 
-async function tiktokSuggest(store, title) {
+export async function tiktokSuggest(store, title) {
   const { cipher, token } = await tiktokContext(store);
   try {
     const data = await tiktokCall('POST', '/product/202309/categories/recommend', cipher, token, {}, {
@@ -488,8 +488,11 @@ async function tiktokSuggest(store, title) {
 
 async function tiktokImage(cipher, token, url) {
   const res = await fetch(url);
-  if (!res.ok) throw new Error(`Could not read Shopee photo (HTTP ${res.status})`);
-  const blob = await res.blob();
+  if (!res.ok) throw new Error(`Could not read photo (HTTP ${res.status})`);
+  return tiktokImageBlob(cipher, token, await res.blob());
+}
+
+export async function tiktokImageBlob(cipher, token, blob, full = false) {
   const path = '/product/202309/images/upload';
   const query = { app_key: TIKTOK_APP_KEY, timestamp: String(Math.floor(Date.now() / 1000)) };
   const sign = tiktokSign(path, query);
@@ -507,7 +510,7 @@ async function tiktokImage(cipher, token, url) {
     err.platformRejected = true;
     throw err;
   }
-  return data.data?.uri;
+  return full ? data.data : data.data?.uri;
 }
 
 async function tiktokWarehouse(cipher, token) {

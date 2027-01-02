@@ -6,6 +6,8 @@ import Dashboard from '@/pages/Dashboard'
 import Orders from '@/pages/Orders'
 import BulkPrint from '@/pages/BulkPrint'
 import Products from '@/pages/Products'
+import ProductDetail from '@/pages/ProductDetail'
+import ProductCreate from '@/pages/ProductCreate'
 import Boost from '@/pages/Boost'
 import FlashDeals from '@/pages/FlashDeals'
 import Inventory from '@/pages/Inventory'
@@ -70,6 +72,30 @@ function App() {
           element={
             <AppShell>
               <Products />
+            </AppShell>
+          }
+        />
+        <Route
+          path="/products/new"
+          element={
+            <AppShell>
+              <ProductCreate />
+            </AppShell>
+          }
+        />
+        <Route
+          path="/products/copy"
+          element={
+            <AppShell>
+              <ProductCreate />
+            </AppShell>
+          }
+        />
+        <Route
+          path="/products/:storeId/:productId"
+          element={
+            <AppShell>
+              <ProductDetail />
             </AppShell>
           }
         />

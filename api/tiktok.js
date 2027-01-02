@@ -39,7 +39,16 @@ import {
 } from './_lib/promotionActions.js';
 import { dealDetail } from './_lib/promotionDeals.js';
 import { loadCatalog } from './_lib/listingCatalog.js';
-import { prepareListing, uploadListing, categoryFields, checkListing, lazadaSaleProps } from './_lib/listingUpload.js';
+import { prepareListing, checkListing, lazadaSaleProps } from './_lib/listingUpload.js';
+import {
+  productDetail,
+  updateProduct,
+  suggestFor,
+  createProduct,
+  categoryFieldsFor,
+  searchCategories,
+  uploadPhoto,
+} from './_lib/productManager.js';
 import {
   isBigSellerStore,
   handleBigSellerIngest,
@@ -1021,9 +1030,35 @@ async function handleListings(req, res) {
     }
     // { op: 'upload', store_id: target, draft } -> creates the listing (TikTok as a draft)
     if (op === 'upload') {
-      const result = await uploadListing(store, req.body?.draft);
-      console.log(`[listing-upload] ${store.platform} ${store.id} created ${result.productId} from Shopee ${req.body?.draft?.itemId}`);
+      const result = await createProduct(store, req.body?.draft);
+      console.log(`[listing-upload] ${store.platform} ${store.id} created ${result.productId} from ${req.body?.draft?.itemId || 'a new product'}`);
       return res.status(200).json({ success: true, result });
+    }
+    // Products page. { op: 'detail', store_id, product_id } -> one product, live (reads only)
+    if (op === 'detail') {
+      const product = await productDetail(store, req.body?.product_id);
+      return res.status(200).json({ success: true, product });
+    }
+    // { op: 'update', store_id, product_id, changes } -> changes that product on the shop
+    if (op === 'update') {
+      const results = await updateProduct(store, req.body?.product_id, req.body?.changes);
+      console.log(`[products] ${store.platform} ${store.id} updated ${req.body?.product_id}: ${results.map((r) => `${r.part}=${r.ok ? 'ok' : 'failed'}`).join(' ')}`);
+      return res.status(200).json({ success: true, results });
+    }
+    // { op: 'suggest', store_id: target, title } -> category + required fields for a new product (reads only)
+    if (op === 'suggest') {
+      const out = await suggestFor(store, String(req.body?.title ?? ''));
+      return res.status(200).json({ success: true, ...out });
+    }
+    // { op: 'search_categories', store_id, query } -> Shopee categories by name (reads only)
+    if (op === 'search_categories') {
+      const categories = await searchCategories(store, req.body?.query);
+      return res.status(200).json({ success: true, categories });
+    }
+    // { op: 'photo', store_id, data (base64), type } -> puts a phone photo on the platform's image host
+    if (op === 'photo') {
+      const out = await uploadPhoto(store, req.body?.data, req.body?.type);
+      return res.status(200).json({ success: true, ...out });
     }
     // { op: 'check', store_id: target, draft } -> TikTok checks the listing; creates nothing
     if (op === 'check') {
@@ -1032,13 +1067,13 @@ async function handleListings(req, res) {
     }
     // { op: 'category_fields', store_id: target, category_id } -> Lazada's required fields for it (reads only)
     if (op === 'category_fields') {
-      const required = await categoryFields(store, req.body?.category_id);
+      const required = await categoryFieldsFor(store, req.body?.category_id);
       const saleProps = store.platform === 'lazada' ? await lazadaSaleProps(store, req.body?.category_id).catch(() => []) : [];
       return res.status(200).json({ success: true, required, saleProps });
     }
     if (op) return res.status(400).json({ success: false, error: `Unknown op "${op}"` });
 
-    const catalog = await loadCatalog(store);
+    const catalog = await loadCatalog(store, { withUnlisted: Boolean(req.body?.with_unlisted) });
     return res.status(200).json({
       success: true,
       storeId: store.id,
